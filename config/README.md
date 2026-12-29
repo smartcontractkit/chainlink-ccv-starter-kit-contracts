@@ -12,9 +12,14 @@ Each file has exactly one writer:
 | `operator/lanes/` | directed lane | per-lane config: `versionTag` (which verifier serves the lane), `remoteChainConfig` (fee, gas, payload size, optional router override), allowlist | the operator |
 | `deployments/`  | chain         | the record of deployed artifacts and their constructor args | the deploy scripts |
 
-Files starting with `_template` document the full schema; files ending in `.example.json`
+Files starting with `_template` show each file's layout, not every optional key; files ending in `.example.json`
 are illustrative. Real files are named by the chain alias (`sepolia.json`) or lane
 (`sepolia-to-base_sepolia.json`).
+
+Each file is checked when it loads. A key that `src/lib/ConfigSchemaLib.sol` does not list
+for its object fails the load, and so does a list written as anything but a JSON array. A
+misspelt optional key (`routr`, `bpsFeeConfg`) is therefore an error, not an absent key that
+takes its default.
 
 ## Fork the kit before you start
 
@@ -65,13 +70,15 @@ accepts it. The loader rejects any key outside this set, so operator data cannot
 > in `BalanceReport`, sweep and hand-edit it out — the sync will not re-add it.
 >
 > ⚠️ Every entry must be a real ERC20 **with code**. A zero address, a codeless address,
-> or a `balanceOf` that reverts fails the `SweepFees` build with the offending entry named —
-> a broken entry is a misconfiguration, never treated as an empty balance. `BalanceReport`
-> flags such an entry as `UNREADABLE`.
+> or a `balanceOf` that reverts is skipped by `SweepFees` with a `WARN SKIP` naming the
+> entry — never read as an empty balance, and never blocking the healthy tokens. Fix or
+> remove it. `BalanceReport` flags such an entry as `UNREADABLE`.
 
 ## `operator/lanes/<source>-to-<dest>.json`
 
 A **directed** lane (source → dest). Contracts deploy on both chains of every lane.
+One file per direction: a second file with the same source and dest (even under another
+`versionTag`) fails `make validate-config` and is refused by the configure scripts.
 
 ```jsonc
 {
@@ -90,6 +97,7 @@ A **directed** lane (source → dest). Contracts deploy on both chains of every 
   //    `router` is OPTIONAL: absent inherits the SOURCE chain's synced router
   //    (chains/<alias>.json, maintained by script/config/sync-ccip-config.sh).
   //    An explicit 0x0 pauses the lane: see "Pausing a lane" below.
+  //    Any other explicit value must be that router (make validate-config and make parity-config check it).
   "remoteChainConfig": {
     // "router":          "0x...",   // optional; omit to inherit the source chain's router
     "feeUSDCents":        0,
@@ -100,10 +108,25 @@ A **directed** lane (source → dest). Contracts deploy on both chains of every 
   // -> applyAllowlistUpdates, keyed by DEST chain selector.
   //    allowedSenders is the desired FULL set; the script stages only the delta.
   //    Listing senders requires allowlistEnabled: true.
+  //    To turn it on, run apply-allowlists before apply-remote-config.
   "allowlist": {
     "allowlistEnabled": false,
     "allowedSenders":   []
   }
+
+  // OPTIONAL, BpsFeeCommitteeVerifier only -> setFeeConfig on the SOURCE verifier, keyed
+  //    by DEST selector. Applied by `make apply-bps-config` (after apply-remote-config).
+  //    Absent = the contract default: disabled, so getFee charges the flat feeUSDCents.
+  //    All four keys when present. Same bounds as setFeeConfig, checked at load:
+  //    feeBps <= 10000, capUSDCents >= minFeeUSDCents, minFeeUSDCents > 0 when enabled.
+  //    Constant fee: feeBps 0, or minFeeUSDCents == capUSDCents, charges minFeeUSDCents per
+  //    token transfer without pricing any token (requireAllTokensPriced does not apply).
+  // "bpsFeeConfig": {
+  //   "enabled":        true,
+  //   "feeBps":         5,      // 5 = 0.05% of the transfer's USD value
+  //   "minFeeUSDCents": 50,     // floor
+  //   "capUSDCents":    5000    // cap; <= 65535 (getFee returns uint16)
+  // }
 }
 ```
 
@@ -159,15 +182,30 @@ setting pushed on-chain.
       "roles": {
         "owner":                 "0x...",  // 2-step ownable
         "storageLocationsAdmin": "0x...",  // separate 2-step admin role
-        "allowlistAdmin":        "0x...",  // part of DynamicConfig
-        "feeAggregator":         "0x..."   // DynamicConfig.feeAggregator (distinct from resolver's!)
+        "allowlistAdmin":        "0x...",  // part of DynamicConfig; zero = no admin (allowed)
+        "feeAggregator":         "0x..."   // DynamicConfig.feeAggregator (distinct from resolver's!); must be non-zero
       }
+
+      // OPTIONAL, BpsFeeCommitteeVerifier only -> setRequireAllTokensPriced, applied by
+      // `make apply-bps-config`. true: getFee reverts for a transferred token with no
+      // registered adapter (or a reverting one). Absent = false: such a token counts as zero.
+      // Lanes with a constant bpsFeeConfig (feeBps 0, or floor == cap) price no token either way.
+      // "requireAllTokensPriced": false
+
+      // OPTIONAL, BpsFeeCommitteeVerifier only -> setPriceAdapters, applied by
+      // `make apply-bps-config`: each token this verifier prices and the IPriceAdapter it
+      // uses (the address `make deploy-price-adapter` logs and records). Tokens unique per
+      // verifier, both addresses non-zero. Absent = no adapter registered. To stop pricing
+      // a token, delete its entry, then `make remove-price-adapter`.
+      // The adapter address must be in config/deployments/<alias>.json, recorded for the
+      // same token. Otherwise validate-config fails and apply-bps-config reverts.
+      // "pricedTokens": [{ "token": "0x...", "adapter": "0x..." }]
     }
   ],
   "resolver": {
     "roles": {
       "owner":         "0x...",        // 2-step ownable
-      "feeAggregator": "0x..."         // resolver setFeeAggregator (a SECOND, distinct fee destination)
+      "feeAggregator": "0x..."         // resolver setFeeAggregator (a SECOND, distinct fee destination); must be non-zero
     }
   },
   "factory": {
@@ -179,9 +217,48 @@ setting pushed on-chain.
                                         // [] prunes it and nobody may createAndCall.
                                         // Applied by ApplyFactoryAllowlistUpdates.
     }
-  }
+  },
+  // OPTIONAL: price adapters to DEPLOY on this chain, one per token (unique).
+  // Constructor arguments of an ownerless, immutable contract: DeployPriceAdapter reads
+  // the entry for its TOKEN argument. Keys depend on "contract"; any other key is rejected.
+  // Declaring one here registers it nowhere: a verifier uses an adapter only when its
+  // own "pricedTokens" names it.
+  "priceAdapters": [
+    {
+      "contract": "WstETHUSDPriceAdapter",     // Ethereum: one direct wstETH/USD feed
+      "token":    "0x...",                     // wstETH on this chain (must be 18-decimal)
+      "usdFeed":  "0x...",                     // Chainlink wstETH/USD
+      "usdMaxStaleness": 90000                 // seconds; the adapter's maxStaleness
+    },
+    {
+      "contract": "WstETHUSDL2PriceAdapter",   // L2s: wstETH/ETH x ETH/USD
+      "token":    "0x...",
+      "rateFeed": "0x...",                     // Chainlink wstETH/ETH
+      "rateMaxStaleness": 86400,
+      "usdFeed":  "0x...",                     // Chainlink ETH/USD
+      "usdMaxStaleness": 3600,
+      "sequencerUptimeFeed": "0x...",          // Chainlink L2 Sequencer Uptime Feed, or the
+                                               // zero address for no sequencer check
+      "gracePeriod": 3600                      // seconds after sequencer recovery; 0 with
+                                               // a zero sequencerUptimeFeed, else [60, 21600]
+    }
+  ]
 }
 ```
+
+> **`priceAdapters` staleness**: set each bound to the feed's heartbeat **plus a buffer**;
+> a bound equal to the heartbeat reverts quotes whenever an update lands slightly late.
+> Typical values: wstETH/USD (24h heartbeat) `90000`; wstETH/ETH `86400` and ETH/USD
+> `3600`, but check each feed's heartbeat on the target L2. Staleness bounds must lie in
+> `[60, 604800]` and `gracePeriod` in `[60, 21600]` (`PriceFeedLib`); the constructor
+> reverts otherwise.
+>
+> **No sequencer uptime feed**: on a chain Chainlink publishes no sequencer uptime feed
+> for, set `"sequencerUptimeFeed": "0x0000000000000000000000000000000000000000"` **and**
+> `"gracePeriod": 0`. The adapter then prices without a sequencer check. Both keys stay
+> required, and the opt-out must be the explicit pair: a zero feed with any other
+> `gracePeriod` is rejected by the config loader (and by the constructor,
+> `GracePeriodWithoutSequencerFeed`), so a forgotten address cannot switch the check off.
 
 > **`allowedFinality` is the ALLOWED finality** set on the verifier via
 > `setAllowedFinalityConfig`: the requests a sender may make, as alternatives. Full finality
@@ -199,6 +276,8 @@ Notes:
 - `DriftCheck` compares every RECORDED verifier against ITS entry; a recorded
   verifier without one is drift. Delete an entry together with its deployment record
   when the verifier retires.
+- The `verifiers[]` tags declare the resolver's inbound map: `apply-inbound` maps each one
+  to its recorded verifier, and `DriftCheck` reports any other tag the resolver holds.
 
 ## `operator.json`
 
@@ -234,10 +313,15 @@ as plain fields (`args`) and pre-ABI-encoded (`encodedArgs`, what
 this file: it records what was deployed, not current intent.
 
 The `verifiers` array maps each DEPLOYED catalogued versionTag to its entry on this
-chain — the stored mirror of the resolver's inbound map: one entry per live verifier,
+chain — the address the resolver's inbound map gets for each declared tag: one entry per live verifier,
 tags unique per chain. `DeployVerifier` APPENDS an entry per deploy (a duplicate tag
 reverts; `ALLOW_TAG_REPLACE=true` replaces that entry, for redoing a deploy that went
 wrong before anything referenced it — never while it carries traffic).
+
+`BootstrapFactory`, `DeployResolver` and `DeployPriceAdapter` likewise revert when the
+record already names a factory, a resolver, or an adapter for that token, unless
+`ALLOW_FACTORY_REPLACE=true`, `ALLOW_RESOLVER_REPLACE=true` or `ALLOW_ADAPTER_REPLACE=true`
+is set.
 
 ```jsonc
 {
@@ -258,6 +342,7 @@ wrong before anything referenced it — never while it carries traffic).
     {
       "versionTag": "0x00010001",  // old verifier keeps verifying in-flight messages
       "address":    "0x...",
+      "contract":   "CommitteeVerifier",  // or BpsFeeCommitteeVerifier; picks verify.sh's source
       "args": {
         "feeAggregator":    "0x...",  // mutable on-chain afterwards
         "allowlistAdmin":   "0x...",  // mutable on-chain afterwards
@@ -266,15 +351,32 @@ wrong before anything referenced it — never while it carries traffic).
       },
       "encodedArgs": "0x..."       // abi.encode(dynamicConfig, storageLocations, rmn, versionTag)
     }
+  ],
+  "priceAdapters": [               // written by DeployPriceAdapter: every adapter deployed
+    {
+      "contract": "WstETHUSDL2PriceAdapter",
+      "address":  "0x...",
+      "args": {                    // every key on every entry; zero where the contract takes none
+        "token": "0x...", "rateFeed": "0x...", "usdFeed": "0x...",
+        "rateMaxStaleness": 86400, "usdMaxStaleness": 3600,
+        "sequencerUptimeFeed": "0x...", "gracePeriod": 3600
+      },
+      "encodedArgs": "0x..."       // abi.encode of that contract's constructor arguments
+    }
   ]
 }
 ```
 
-Every entry is written complete by `DeployVerifier`; the loader rejects a record whose
-entries are missing their `args`/`encodedArgs` rather than reading them as zeroes.
+Every entry is written complete by `DeployVerifier` (or `DeployBpsVerifier`); the loader
+rejects a record whose entries are missing their `args`/`encodedArgs` rather than reading
+them as zeroes. `contract` is the one exception: an entry without it predates the field and
+reads as `CommitteeVerifier`.
 
-Retiring a verifier once its lanes have drained: stage an inbound update of
-`{tag, address(0)}` on the resolver, then delete the entry from the record.
-`DriftCheck` compares the inbound map closed-world, so an entry left in only one of
-the two places is reported as drift.
+Retiring a verifier once its lanes have drained: revoke its committees and sweep its fees
+first (both need the record entry), delete its `verifiers[]` entry from the operator file
+together with its entry in the record, then run `REMOVE_UNDECLARED_INBOUND_IMPLEMENTATIONS=true make
+apply-inbound` (it stages `{tag, address(0)}` on the resolver, and refuses while the record
+still holds the tag).
+`DriftCheck` compares the inbound map closed-world against the `verifiers[]` entries, so a
+tag left on the resolver or in the record without one is reported as drift.
 

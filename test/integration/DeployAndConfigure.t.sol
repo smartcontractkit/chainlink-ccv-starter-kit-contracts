@@ -9,7 +9,9 @@ import {SetFeeAggregator} from "../../script/configure/SetFeeAggregator.s.sol";
 import {DeployVerifier} from "../../script/deploy/DeployVerifier.s.sol";
 import {DriftCheck} from "../../script/governance/DriftCheck.s.sol";
 import {LaneParityCheck} from "../../script/governance/LaneParityCheck.s.sol";
+import {BpsFeeConfig} from "../../src/bps/BpsFeeConfig.sol";
 import {BaseScript} from "../../src/lib/BaseScript.sol";
+import {BpsConfigLib} from "../../src/lib/BpsConfigLib.sol";
 import {Types} from "../../src/lib/Types.sol";
 import {MockRMN} from "../mocks/MockRMN.sol";
 import {CommitteeVerifierSetup} from "./CommitteeVerifierSetup.t.sol";
@@ -128,7 +130,7 @@ contract DeployAndConfigureTest is CommitteeVerifierSetup {
     lanes[0] = _entryOf(lane);
 
     assertEq(
-      driftCheck.checkAll(_deployment(), _roles(), lanes),
+      driftCheck.checkAll(_deployment(), _chainConfig(), _roles(), lanes),
       0,
       "a lane configured through the scripts must not read back as drift"
     );
@@ -215,7 +217,7 @@ contract DeployAndConfigureTest is CommitteeVerifierSetup {
 
     vm.expectRevert(
       "DeployVerifier: versionTag 0x00010001 already recorded for local"
-      " - pick a new tag, or set ALLOW_TAG_REPLACE=true to replace a deploy nothing references yet"
+      " - pick a new tag, or set ALLOW_TAG_REPLACE=true to replace a deploy nothing routes to yet"
     );
     // the expected revert is the assertion; the return is irrelevant
     // forge-lint: disable-next-line(unused-return)
@@ -234,13 +236,67 @@ contract DeployAndConfigureTest is CommitteeVerifierSetup {
     assertEq(deployment.verifiers[0].addr, address(0xBEEF), "new address under the same tag");
   }
 
+  // ---------------------------------------------------------------------------
+  //  ALLOW_TAG_REPLACE is refused while the resolver routes to the old verifier (L-22)
+  // ---------------------------------------------------------------------------
+
+  function _refusedPrefix() internal view returns (string memory) {
+    return string.concat(
+      "DeployVerifier: ALLOW_TAG_REPLACE refused - verifier ",
+      vm.toString(address(verifier)),
+      " recorded for tag 0x00010001 is live on resolver ",
+      vm.toString(address(resolver)),
+      " ("
+    );
+  }
+
+  string internal constant REFUSED_FIX =
+    "): messages may still be pending under it. Rotate to a new tag (docs/src/operations.md, Rotating a verifier)";
+
+  function test_requireUnrouted_refusesWhileInboundRoutesToIt() public {
+    resolver.applyInboundImplementationUpdates(applyInbound.toInboundArgs(VERSION_TAG, address(verifier)));
+    DeployVerifierHarness harness = new DeployVerifierHarness();
+    vm.expectRevert(bytes(string.concat(_refusedPrefix(), "inbound for tag 0x00010001", REFUSED_FIX)));
+    harness.requireUnrouted(_deployment(), VERSION_TAG);
+  }
+
+  function test_requireUnrouted_refusesWhileAnotherTagRoutesToIt() public {
+    // Any inbound tag counts, not only the one being replaced.
+    resolver.applyInboundImplementationUpdates(applyInbound.toInboundArgs(VERSION_TAG_V2, address(verifier)));
+    DeployVerifierHarness harness = new DeployVerifierHarness();
+    vm.expectRevert(bytes(string.concat(_refusedPrefix(), "inbound for tag 0x00010002", REFUSED_FIX)));
+    harness.requireUnrouted(_deployment(), VERSION_TAG);
+  }
+
+  function test_requireUnrouted_refusesWhileOutboundRoutesToIt() public {
+    resolver.applyOutboundImplementationUpdates(_outboundArgs(_lane()));
+    DeployVerifierHarness harness = new DeployVerifierHarness();
+    vm.expectRevert(bytes(string.concat(_refusedPrefix(), "outbound to dest selector 2222", REFUSED_FIX)));
+    harness.requireUnrouted(_deployment(), VERSION_TAG);
+  }
+
+  function test_requireUnrouted_passesWhenNothingRoutesToIt() public {
+    // The resolver routes the tag elsewhere: the recorded verifier is not live.
+    resolver.applyInboundImplementationUpdates(applyInbound.toInboundArgs(VERSION_TAG, address(pausableVerifier)));
+    new DeployVerifierHarness().requireUnrouted(_deployment(), VERSION_TAG);
+  }
+
+  function test_requireUnrouted_passesWithoutAResolver() public {
+    Types.Deployment memory deployment = _deployment();
+    deployment.resolver = address(0);
+    new DeployVerifierHarness().requireUnrouted(deployment, VERSION_TAG);
+    deployment.resolver = address(0xDEAD); // recorded but not deployed: nothing can route
+    new DeployVerifierHarness().requireUnrouted(deployment, VERSION_TAG);
+  }
+
   // ===========================================================================
   //  upgrade ceremony — the multi-verifier acceptance test
   // ===========================================================================
 
   /// @notice Wire verifier 1, deploy verifier 2, pin the lane to it, wire, and cut
   ///         over. Verifier 1 keeps verifying in-flight messages (its inbound entry
-  ///         survives) while verifier 2 takes new traffic (outbound flipped), and both
+  ///         survives) while verifier 2 takes new traffic (outbound flipped). DriftCheck
+  ///         flags verifier 1's now-undeclared committee until it is revoked, then both
   ///         governance checks read the two-verifier state as clean.
   function test_upgradeCeremony_gen2TakesTrafficWhileGen1KeepsVerifying() public {
     // ---- verifier 1 fully wired ----
@@ -286,21 +342,44 @@ contract DeployAndConfigureTest is CommitteeVerifierSetup {
     // ---- both governance checks agree the two-verifier state is clean ----
     Types.Deployment memory deployment = _deployment();
     deployment.verifiers = new Types.VerifierDeployment[](2);
-    deployment.verifiers[0].versionTag = VERSION_TAG;
-    deployment.verifiers[0].addr = address(verifier);
-    deployment.verifiers[1].versionTag = VERSION_TAG_V2;
-    deployment.verifiers[1].addr = address(verifierV2);
+    deployment.verifiers[0] = _verifierRecord(VERSION_TAG, address(verifier));
+    deployment.verifiers[1] = _verifierRecord(VERSION_TAG_V2, address(verifierV2));
     Types.LaneCommittee[] memory lanes = new Types.LaneCommittee[](1);
     lanes[0] = _entryOf(lane);
-    assertEq(driftCheck.checkAll(deployment, _rolesBothVerifiers(), lanes), 0, "DriftCheck clean");
+    // During the drain, verifier 1 still holds the committee for the lane's source, and
+    // no lane declares it for verifier 1 any more: DriftCheck reports exactly that live
+    // authorization, and nothing else.
+    assertEq(
+      driftCheck.checkAll(deployment, _chainConfig(), _rolesBothVerifiers(), lanes),
+      1,
+      "DriftCheck: only gen-1's undeclared committee"
+    );
+
+    // Drain complete: revoke gen-1's committee (what REMOVE_UNDECLARED_SIGNATURE_CONFIGS stages).
+    uint64[] memory removals = new uint64[](1);
+    removals[0] = lane.source.chainSelector;
+    _exec(applySig.callFor(address(verifier), removals, new SignatureQuorumValidator.SignatureConfig[](0)));
+    assertEq(driftCheck.checkAll(deployment, _chainConfig(), _rolesBothVerifiers(), lanes), 0, "DriftCheck clean");
 
     LaneParityCheck parity = new LaneParityCheck();
+    // A lane file names two different chains (ConfigLib rejects one chain on both ends),
+    // so the source leg reads only the outbound state.
+    lane.dest.aliasName = "local_dest";
+    Types.ChainConfig memory sourceChain = _chainConfig();
+    sourceChain.router = lane.remote.router;
     Types.ChainConfig memory destChain = _chainConfig();
     destChain.chainSelector = DEST_SELECTOR;
+    assertEq(parity.checkConfigParity(lane, sourceChain, destChain, deployment, deployment), 0, "config parity clean");
     assertEq(
-      parity.checkConfigParity(lane, _chainConfig(), destChain, deployment, deployment), 0, "config parity clean"
+      parity.checkSourceSide(
+        lane,
+        deployment,
+        BpsFeeConfig({enabled: false, feeBps: 0, minFeeUSDCents: 0, capUSDCents: 0}),
+        new BpsConfigLib.VerifierBpsPolicy[](0)
+      ),
+      0,
+      "source side clean"
     );
-    assertEq(parity.checkSourceSide(lane, deployment), 0, "source side clean");
     assertEq(parity.checkDestSide(_entryOf(lane), lane.versionTag, deployment), 0, "dest side clean");
   }
 

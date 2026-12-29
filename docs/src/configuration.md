@@ -12,7 +12,7 @@ config/
   deployments/<alias>.json    per chain: recorded addresses; verifiers[] maps tag → address
 ```
 
-Files named `_template.json` document the full schema. Files ending `.example.json` are
+Files named `_template.json` show each file's layout, not every optional key. Files ending `.example.json` are
 illustrative. Real files are named after the chain alias (`sepolia.json`) or the lane
 (`sepolia-to-base_sepolia.json`).
 
@@ -30,8 +30,8 @@ the sync tooling never touches.
 Onboarding a new chain:
 
 ```bash
-# 1. find the chain's selector — requires: nothing
-make discover
+# 1. find the chain's selector — requires: nothing (mainnet by default)
+make discover CCIP_ENV=testnet
 
 # 2. create config/chains/<alias>.json with the Chainlink fields filled in
 #    requires: CHAIN, SELECTOR
@@ -42,6 +42,8 @@ make add-chain CHAIN=sepolia SELECTOR=16015286601757825753
 
 `add-chain` never overwrites an existing file — re-running it prints `OK` if the file
 agrees with the API, or a field-by-field `WARN` diff if it does not, and writes nothing.
+If the file appears while `add-chain` is running (a second run or a manual edit), it stops
+with `GUARD FAIL` and leaves that file alone.
 
 Staying in sync:
 
@@ -54,9 +56,22 @@ make sync-chain CHAIN=sepolia  # accept upstream values, one chain — requires:
 (**0** clean, **1** drift, **2** couldn't run), so it slots into the same CI shape.
 
 `sync-chain` accepts upstream values one chain at a time, because `rmn` is **immutable
-inside a deployed verifier and has no getter** — the config file is the only record of
-what was deployed. Treat a post-deploy `rmn` drift as something to investigate, one
-chain at a time.
+inside a deployed verifier and has no getter**. Treat a post-deploy `rmn` drift as
+something to investigate, one chain at a time.
+
+`router` and `rmn` are the two security-relevant fields, so `sync-chain` refuses to change
+them without an explicit override, and writes nothing for that chain when it refuses:
+
+- **`rmn`**, always: `ALLOW_RMN_CHANGE=true make sync-chain CHAIN=<alias>`. The verifiers
+  recorded in `config/deployments/<alias>.json` keep their RMN, so `make drift` then flags each
+  one until it is redeployed.
+- **`router`**, always: `ALLOW_ROUTER_CHANGE=true make sync-chain CHAIN=<alias>`. Every
+  lane without a router override picks it up on the next `make apply-remote-config`.
+
+`sync-check` stays read-only and names a pending change with the override it would need.
+
+A `chainId` that differs from upstream is a `CONFLICT` in both `sync-check` and `sync-chain` and is never
+written; only a `0` chainId is filled in.
 
 `explorerAddressPath` is nullable upstream. When the API serves no explorer for a chain
 the field is skipped entirely — never compared, never written — so a value you set by
@@ -69,7 +84,8 @@ Field semantics, the `--env mainnet` flag, and debugging the raw API output are 
 
 A lane file describes traffic in **one direction only**: `<source>-to-<dest>.json` covers
 source → destination. Traffic the other way is its own lane — a second file with the
-names flipped.
+names flipped. Each direction has exactly **one** file, even across a verifier rotation:
+[one file per directed lane](configure.md#one-file-per-directed-lane).
 
 This is not bookkeeping — each field belongs to one side, so reversing the direction
 changes what every value means:
@@ -85,7 +101,7 @@ The router is the **local** router of whichever chain is the *source* — not th
 chain's router. You normally don't write it at all: leave `remoteChainConfig.router` out
 of the lane file and it is inherited from the source chain's `chains/<alias>.json`, which
 is kept correct by the [sync tooling](#where-the-chainlink-fields-come-from). Set it explicitly only to
-`0x0`, to pause the lane.
+`0x0`, to pause the lane; `make validate-config` and `make parity-config` report any other value that is not the source chain's router.
 
 The two directions have separate committees: A → B uses the `signatureConfig` on A's
 entry for the tag, B → A uses B's. Every destination of one source applies that source's
@@ -165,7 +181,10 @@ the destination has already acted on the message. `{}` is the safe default.
 The scripts encode the block into the FinalityCodec `bytes4` the verifier stores — the
 `safe` flag at bit 16, the depth in the low 16 bits (1..65535) — so a config value can
 never set one of the codec's reserved bits 17-31. Drift output prints both the hex and
-its reading in words, so a value set by other tooling is legible too.
+its reading in words, so a value set by other tooling is legible too. The block has no
+field for a reserved bit, so both commands stop at an on-chain value that sets one:
+`make snapshot` refuses to record it unless `ALLOW_DROP_RESERVED_FINALITY_BITS=true`, and
+`make set-finality-config` refuses to overwrite it unless `ALLOW_CLEAR_RESERVED_FINALITY_BITS=true`.
 
 The cap is enforced on the **source**, at quote time: a disallowed finality fails in the
 verifier's `getFee`; the inbound path never looks at finality. And it applies per

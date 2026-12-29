@@ -62,7 +62,8 @@ bytecode you actually ship, and only adds `deny = "warnings"`.
 [`config/README.md`](config/README.md): `chains/` is synced from the CCIP API, `operator.json` + `operator/`
 are the operator's, `deployments/` is written by the deploy scripts. The `ConfigLib` loader rejects any key
 outside a file's documented set, so adding a field is not a one-line change: add it to the loader in
-[`src/lib/ConfigLib.sol`](src/lib/ConfigLib.sol), to the matching `_template.json`, and to
+[`src/lib/ConfigLib.sol`](src/lib/ConfigLib.sol), to its key set in
+[`src/lib/ConfigSchemaLib.sol`](src/lib/ConfigSchemaLib.sol), to the matching `_template.json`, and to
 [Config file schema](docs/src/config-schema.md), or the file stops loading.
 
 **Every `configure` / `ownership` / `fee` run needs `OUTPUT_MODE`, and it has no default.** `EOA` broadcasts
@@ -97,7 +98,7 @@ drafts a GitHub release with auto-generated notes from the merged PRs. Add
 Stated so an agent does not assume coverage that is not there.
 
 - **The shell wrappers under `script/` have no unit tests.** `shellcheck --severity=warning` and the offline
-  `script/config/selftest.sh` are their only gates in CI.
+  `script/config/selftest.sh` and `script/governance/selftest.sh` are their only gates in CI.
 - **`make deployments-check` is not wired into CI.** A stale `docs/src/deployments.md` will not fail a build
   unless you run the check yourself, so regenerate the page (`make deployments-doc`) as part of any change
   that adds or moves a deployment.

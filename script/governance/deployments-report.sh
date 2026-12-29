@@ -9,7 +9,8 @@
 #
 #  Also asserts the cross-chain invariant while it is here: the resolver must be at
 #  the SAME address on every chain. A divergence is flagged in the output and sets
-#  a non-zero exit, so this doubles as a CI check.
+#  a non-zero exit, so this doubles as a CI check. A verifier whose recorded rmn
+#  differs from its chain config's is flagged the same way (rmn is immutable).
 #
 #  Explorer links come from the optional `explorerAddressPath` field (synced from the API).
 #
@@ -17,7 +18,7 @@
 #           (no args)  write docs/src/deployments.md
 #           --check    print to stdout, write nothing; exit 1 if the file is stale
 #
-#  Exit: 0 OK | 1 resolver divergence or (with --check) stale output
+#  Exit: 0 OK | 1 resolver divergence, rmn mismatch, or (with --check) stale output
 #        2 MISSING_TOOL, bad arguments, a malformed record, or a refused write
 # =============================================================================
 set -uo pipefail
@@ -89,11 +90,29 @@ aliases() {
 # Indexing a non-object errors in jq and yields empty output, which would render a page of
 # blank cells and still exit 0. Check every record's shape once, up front.
 for n in $(aliases); do
-    if ! jq -e '(.factory | type == "object") and (.resolver | type == "object") and (.verifiers | type == "array")' \
+    if ! jq -e -L script/config 'include "core-fields";
+        def opt(f): . == null or f;
+        (.factory | type == "object") and (.resolver | type == "object") and (.verifiers | type == "array")
+        and (.factory.address | opt(hex(40))) and (.resolver.address | opt(hex(40)))
+        and (.resolver.salt | opt(hex(64)))
+        and all(.verifiers[]; (.versionTag | hex(8)) and (.address | opt(hex(40)))
+            and (.args.rmn | opt(hex(40)))
+            and ((.args.storageLocations // []) | type == "array" and all(.[]; type == "string")))' \
         "$DEPLOYMENTS_DIR/$n.json" > /dev/null 2>&1; then
         echo "[deployments-report] MALFORMED: $DEPLOYMENTS_DIR/$n.json" >&2
-        echo "                     .factory and .resolver must be objects holding an address and" >&2
-        echo "                     .verifiers an array; see config/deployments/_template.json." >&2
+        echo "                     .factory and .resolver must be objects and .verifiers an array; addresses" >&2
+        echo "                     0x + 40 hex, versionTag 0x + 8 hex, resolver.salt 0x + 64 hex, and" >&2
+        echo "                     args.storageLocations an array of strings. See config/deployments/_template.json." >&2
+        exit 2
+    fi
+    if ! jq -e -L script/config 'include "core-fields";
+        (.explorerAddressPath | . == null or . == "" or explorer_prefix_ok)
+        and (.rmn | . == null or hex(40))
+        and (.chainId | tostring | test("^[0-9]+$")) and (.chainSelector | tostring | test("^[0-9]+$"))' \
+        "$CHAINS_DIR/$n.json" > /dev/null 2>&1; then
+        echo "[deployments-report] MALFORMED: $CHAINS_DIR/$n.json" >&2
+        echo "                     explorerAddressPath must be empty or https://host[:port][/path], rmn" >&2
+        echo "                     0x + 40 hex, and chainId and chainSelector decimal." >&2
         exit 2
     fi
 done
@@ -118,7 +137,7 @@ link() {
 addr() { jq -r --arg k "$2" '.[$k].address // "'"$ZERO"'"' "$DEPLOYMENTS_DIR/$1.json"; }
 
 render() {
-    local names resolvers=""
+    local names resolvers="" rmn_mismatch=""
     names="$(aliases)"
 
     echo "# Deployed addresses"
@@ -166,19 +185,34 @@ render() {
     echo "|---|---:|---|---|---|"
     for n in $names; do
         local rec="$DEPLOYMENTS_DIR/$n.json"
-        local chain_id selector salt rmn_cell
+        local chain_id selector salt rmn_cell chain_rmn
         chain_id="$(jq -r '.chainId' "$CHAINS_DIR/$n.json")"
         selector="$(jq -r '.chainSelector' "$CHAINS_DIR/$n.json")"
+        chain_rmn="$(jq -r '.rmn // empty' "$CHAINS_DIR/$n.json")"
         salt="$(jq -r '.resolver.salt // "not recorded"' "$rec")"
         rmn_cell=""
         while IFS=$'\t' read -r tag rmn; do
             [ -n "$tag" ] || continue
             rmn_cell="$rmn_cell${rmn_cell:+<br>}\`$tag\` → \`$rmn\`"
+            # rmn is immutable with no getter, so the record is the only witness of what the
+            # verifier was built with; a chain config that moved since is a finding.
+            if [ "$rmn" != "not recorded" ] \
+                && [ "$(printf '%s' "$rmn" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$chain_rmn" | tr '[:upper:]' '[:lower:]')" ]; then
+                rmn_cell="$rmn_cell ❌ **RMN MISMATCH**: chain config has \`${chain_rmn:-none}\`"
+                rmn_mismatch="yes"
+            fi
         done < <(jq -r '.verifiers[]? | "\(.versionTag)\t\(.args.rmn // "not recorded")"' "$rec")
         [ -n "$rmn_cell" ] || rmn_cell="not recorded"
         printf '| `%s` | %s | `%s` | %s | `%s` |\n' "$n" "$chain_id" "$selector" "$rmn_cell" "$salt"
     done
     echo
+    if [ -n "$rmn_mismatch" ]; then
+        echo "> ❌ A verifier's recorded \`rmn\` differs from its chain config. \`rmn\` is immutable,"
+        echo "> so configuration cannot fix it: redeploy that verifier if the new ARMProxy is"
+        echo "> genuine, or correct \`config/chains/<alias>.json\` if it is not. \`make drift\`"
+        echo "> reports the same mismatch."
+        echo
+    fi
 
     echo "### Verifier storage locations at deploy time"
     echo
@@ -188,7 +222,10 @@ render() {
             [ -n "$tag" ] || continue
             any="yes"
             printf -- '- `%s` `%s`: %s\n' "$n" "$tag" "$locs"
-        done < <(jq -r '.verifiers[]? | [.versionTag, ((.args.storageLocations // []) | if length == 0 then "none recorded" else map("`" + . + "`") | join(", ") end)] | @tsv' \
+        done < <(jq -r '# A code span fenced by more backticks than the longest run inside the value.
+            def code: (([scan("`+")] | map(length) | max // 0) + 1) as $n | ("`" * $n) as $f
+                | if test("^`|`$") then "\($f) \(.) \($f)" else "\($f)\(.)\($f)" end;
+            .verifiers[]? | [.versionTag, ((.args.storageLocations // []) | if length == 0 then "none recorded" else map(code) | join(", ") end)] | @tsv' \
             "$DEPLOYMENTS_DIR/$n.json")
         [ -n "$any" ] || printf -- '- `%s`: no verifiers recorded\n' "$n"
     done
@@ -231,6 +268,7 @@ render() {
 body="$(render)"
 status=0
 printf '%s' "$body" | grep -q "DIVERGES" && status=1
+printf '%s' "$body" | grep -q "RMN MISMATCH" && status=1
 
 if [ "$MODE" = check ]; then
     printf '%s\n' "$body"

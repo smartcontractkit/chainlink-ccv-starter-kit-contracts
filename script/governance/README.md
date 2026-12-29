@@ -13,6 +13,13 @@ The `1` / `2` split is load-bearing: the Solidity scripts log a `DRIFT_DETECTED`
 on real findings, and the wrappers grep for it — a revert *without* the marker (wrong
 RPC, missing deployment record) reports `2`, never a false `1`.
 
+A run that reaches its end logs `CHECK_COMPLETE mismatches=<n>` as its last line, and the
+wrappers read that too: `0` needs a finished run with no finding. Inside a run, a check
+that reverts (a recorded address holding another kind of contract) is logged as one
+finding and the checks after it still run. A run that logged a finding and then stopped
+before its end still reports `1`, and the wrapper's last line says `INCOMPLETE`.
+`./script/governance/selftest.sh` (`make governance-selftest`) tests this mapping offline.
+
 ## `drift-check.sh` — one chain vs its own config
 
 ```bash
@@ -22,9 +29,11 @@ make drift CHAIN=sepolia RPC_URL=$SEPOLIA_RPC_URL
 
 Wraps `DriftCheck.s.sol`: reconciles live on-chain state against `config/chains`,
 `config/chains/`, `config/operator/chains/` and `config/operator/lanes/` for one chain — role holders, fee aggregators, storage
-locations, finality config, resolver implementations, per-lane remote config. Needs an
-RPC. Direction-aware: a chain that is only ever a lane *source* will not have its signer
+locations, finality config, resolver implementations, per-lane remote config, and each
+recorded verifier's deploy-time `rmn` against the chain config (no RPC needed for that
+one). Needs an RPC. Direction-aware: a chain that is only ever a lane *source* will not have its signer
 sets checked (those live on the destination).
+Loads only the lane files that name the chain as source or destination, by alias or by chain selector.
 
 ## `lane-parity-check.sh` — the two chains of one lane vs each other
 
@@ -32,11 +41,11 @@ sets checked (those live on the destination).
 ./script/governance/lane-parity-check.sh <laneName> <sourceRpcUrl> <destRpcUrl>
 ```
 
-Wraps `LaneParityCheck.s.sol` and runs its three legs, aggregating worst-of:
+Wraps `LaneParityCheck.s.sol` and runs its three legs; a mismatch in any leg is `1`, else a leg that did not finish is `2`:
 
-1. `runConfig` — config vs config, no RPC: selector agreement, `versionTag` recorded on
+1. `runConfig` — config vs config, no RPC: selector agreement, lane router vs the source chain's, `versionTag` recorded on
    both chains, recorded resolver salts and addresses identical.
-2. `runSource` — on the source chain: outbound implementation and remote chain config,
+2. `runSource` — on the source chain: outbound implementation, remote chain config, allowlist and bps settings,
    keyed by the destination selector.
 3. `runDest` — on the destination chain: inbound implementation for the *source's*
    `versionTag`, the destination verifier's own immutable tag, and the signer set keyed
@@ -70,6 +79,9 @@ afterwards. Emits:
 - **Resolver address parity** — asserts every recorded resolver is the SAME address;
   a divergence prints the distinct addresses and exits `1`, so the generator doubles as
   a CI check
+- **RMN mismatch** — a verifier whose recorded `rmn` differs from its chain config's is
+  marked `❌ RMN MISMATCH` and also exits `1`: `rmn` is immutable, so this needs a
+  redeploy or a corrected chain config
 
 `--check` renders to stdout without writing and additionally exits `1` when the page on
 disk no longer matches `config/`, or is missing entirely — regeneration is a deliberate
@@ -94,6 +106,7 @@ CCIP API (`chainMetadata.explorer.addressPath`). It is a full URL prefix, not a 
 fragment, so addresses render as links (`<explorerAddressPath>/<address>`) with nothing
 interpolated in between; when empty or absent they render as plain code text. The zero
 address is never linked.
+It must be `https://host[:port][/path]`; otherwise the report exits `2` (MALFORMED).
 
 The API serves it as nullable. For a chain Chainlink has no explorer for, the sync
 tooling skips the field rather than blanking it, so a hand-set value survives — see
@@ -114,3 +127,12 @@ with its live finality, storage locations and role holders, the committee carrie
 an existing operator file. Promote confirmed values
 into `config/operator/chains/<alias>.json` by hand. Output is run-local (snapshots
 hold live role addresses).
+
+For a `BpsFeeCommitteeVerifier` the snapshot also writes that verifier's
+`requireAllTokensPriced` and `pricedTokens` and rebuilds `priceAdapters[]`: per token, the
+adapter the bps verifiers point at (`getPriceAdapter`), described from its public
+immutables. The verifier cannot enumerate its tokens, so the token list is the deployment
+record's `priceAdapters[]` plus the tokens the current operator file declares; an adapter
+registered by hand for any other token is not captured. A declared adapter no verifier
+registers, or one that is not a type the schema can describe, keeps its declared entry;
+each such case is logged as a `NOTE`.

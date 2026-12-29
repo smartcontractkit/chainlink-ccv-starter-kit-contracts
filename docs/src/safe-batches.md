@@ -76,7 +76,8 @@ signers out of band.
 
 Batches can be imported and executed in any order:
 
-- The configure batches write disjoint state.
+- The configure batches, with one exception: to turn a lane's allowlist on, execute the
+  `apply-allowlists` batch before building `apply-remote-config`.
 - The two-step handover is enforced **on-chain** — `acceptOwnership()` reverts unless the
   caller is already the pending holder, so an early accept fails harmlessly.
 
@@ -87,12 +88,20 @@ and executes only its own leg. The one ceremony where order genuinely matters is
 ## When an RPC is required
 
 Always pass `--rpc-url`, in SAFE mode too. SAFE mode never needs a signing **key**, but
-nearly every script reads chain state to build or validate the batch — current values to
-skip what already matches, reachability, role preflights. (The one exception is
-`SetFeeAggregator`, whose calldata comes from `config/` alone.) A missing RPC reverts
+every script reads chain state to build or validate the batch — current values to
+skip what already matches, reachability, role preflights. A missing RPC reverts
 before anything is staged — `BaseScript: no code at … - wrong --rpc-url, or none
 passed?` — so it costs a re-run and nothing else. The batch's `chainId` comes from
 `config/chains/<alias>.json`, not the RPC.
+
+## Batches go stale
+
+A batch that rewrites a verifier's remote chain config (`apply-remote-config`,
+`apply-allowlists`) starts with a `BatchPrecondition.requireUnchanged` call per
+destination it touches. It reverts the whole batch with `StateChanged` if that destination's
+config changed after the batch was built, so an old copy cannot undo a pause. Signers will see
+these calls first in the batch, to the chain's recorded `batchPrecondition`. A `pause-lane`
+batch has no such call. See [Stale Safe batches](operations.md#stale-safe-batches).
 
 ## Verify before signing
 

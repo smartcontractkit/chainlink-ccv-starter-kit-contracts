@@ -9,6 +9,21 @@ import {CommitteeVerifierSetup} from "./CommitteeVerifierSetup.t.sol";
 import {BaseVerifier} from "@chainlink/contracts-ccip/contracts/ccvs/components/BaseVerifier.sol";
 import {IRouter} from "@chainlink/contracts-ccip/contracts/interfaces/IRouter.sol";
 
+/// @dev Drives run()'s body in SAFE mode with in-memory config: the env and `config/` are
+///      process-global, so going through them would make the test order-sensitive.
+contract ApplyRemoteChainConfigUpdatesHarness is ApplyRemoteChainConfigUpdates {
+  function runSafe(
+    string calldata outputAlias,
+    string calldata chainAlias,
+    bytes4 versionTag,
+    Types.Deployment memory deployment,
+    Types.LaneConfig[] memory lanes
+  ) external {
+    _initOutput(OutputMode.SAFE, outputAlias, address(0x5AFE));
+    _run(chainAlias, versionTag, deployment, lanes);
+  }
+}
+
 /// @notice Exercises the ApplyRemoteChainConfigUpdates builder against the real
 ///         audited CommitteeVerifier (deployed by the fixture, owned by this test).
 contract ApplyRemoteChainConfigUpdatesTest is CommitteeVerifierSetup {
@@ -236,5 +251,122 @@ contract ApplyRemoteChainConfigUpdatesTest is CommitteeVerifierSetup {
 
     assertTrue(script.isCurrent(address(verifier), lanes[0]), "remote 111 configured");
     assertTrue(script.isCurrent(address(verifier), lanes[1]), "remote 222 configured");
+  }
+
+  // ---------------------------------------------------------------------------
+  //  allowlistEnabled: this script never turns it on
+  // ---------------------------------------------------------------------------
+
+  /// @dev Turns the allowlist on for `dest` with `sender`, as apply-allowlists would.
+  function _enableAllowlist(
+    uint64 dest,
+    address sender
+  ) internal {
+    BaseVerifier.AllowlistConfigArgs[] memory args = new BaseVerifier.AllowlistConfigArgs[](1);
+    args[0].destChainSelector = dest;
+    args[0].allowlistEnabled = true;
+    args[0].addedAllowlistedSenders = new address[](1);
+    args[0].addedAllowlistedSenders[0] = sender;
+    verifier.applyAllowlistUpdates(args);
+  }
+
+  function _allowlistOffError() internal pure returns (bytes memory) {
+    return bytes(
+      string.concat(
+        "ApplyRemoteChainConfigUpdates: lane test-lane has allowlistEnabled=true, but the verifier has the",
+        " allowlist off for its destination - run make apply-allowlists CHAIN=",
+        SRC_ALIAS,
+        " TAG=",
+        ConfigLib.tagToString(VERSION_TAG),
+        " first (and execute it)"
+      )
+    );
+  }
+
+  function test_argsFor_reverts_whenLaneTurnsTheAllowlistOn() public {
+    assertTrue(_applyRemoteChainConfig(ROUTER, 200000), "setup: apply failed");
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    lane.allowlist.allowlistEnabled = true;
+
+    vm.expectRevert(_allowlistOffError());
+    // the expected revert is the assertion; the call returns no value
+    // forge-lint: disable-next-line(unused-return)
+    script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
+  }
+
+  /// @dev A destination with no remote chain config yet reads as allowlist off.
+  function test_argsFor_reverts_whenNewLaneHasTheAllowlistOn() public {
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    lane.allowlist.allowlistEnabled = true;
+
+    vm.expectRevert(_allowlistOffError());
+    // the expected revert is the assertion; the call returns no value
+    // forge-lint: disable-next-line(unused-return)
+    script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
+  }
+
+  /// @dev apply-allowlists first, on a destination with no remote chain config: the
+  ///      remote config then stages and keeps the flag and the senders.
+  function test_argsFor_stages_afterApplyAllowlistsTurnedTheAllowlistOn() public {
+    address sender = address(0x5E11);
+    _enableAllowlist(DEST, sender);
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    lane.allowlist.allowlistEnabled = true;
+
+    (BaseVerifier.RemoteChainConfigArgs[] memory args, uint256 matched) =
+      script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
+    assertEq(matched, 1);
+    assertEq(args.length, 1, "router and fees still to set");
+    BaseScript.Call memory call = script.callFor(address(verifier), args);
+    (bool ok,) = call.to.call(call.data);
+    assertTrue(ok, "apply failed");
+
+    (BaseVerifier.RemoteChainConfigArgs memory cfg, address[] memory senders) = verifier.getRemoteChainConfig(DEST);
+    assertEq(address(cfg.router), ROUTER, "router set");
+    assertTrue(cfg.allowlistEnabled, "allowlist still on");
+    assertEq(senders.length, 1, "senders kept");
+    assertEq(senders[0], sender, "senders kept");
+  }
+
+  function test_argsFor_stages_whenLaneTurnsTheAllowlistOff() public {
+    assertTrue(_applyRemoteChainConfig(ROUTER, 200000), "setup: apply failed");
+    _enableAllowlist(DEST, address(0x5E11));
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    assertFalse(lane.allowlist.allowlistEnabled, "setup: lane has the allowlist off");
+
+    (BaseVerifier.RemoteChainConfigArgs[] memory args, uint256 matched) =
+      script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
+    assertEq(matched, 1);
+    assertEq(args.length, 1, "the flag change stages");
+    assertFalse(args[0].allowlistEnabled, "writes the flag off");
+  }
+
+  // ---------------------------------------------------------------------------
+  //  run: a run that stages nothing still clears the previous run's batch
+  // ---------------------------------------------------------------------------
+
+  function test_run_nothingToDo_removesStaleBatch() public {
+    string memory outputAlias = "test/remote-config-nothing-to-do";
+    string memory path =
+      _plantStaleBatch(outputAlias, string.concat("apply-remote-chain-config-", SRC_ALIAS, "-0x00010001"));
+    assertTrue(_applyRemoteChainConfig(ROUTER, 200000), "setup: apply failed");
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    assertTrue(script.isCurrent(address(verifier), lane), "setup: already current");
+
+    new ApplyRemoteChainConfigUpdatesHarness()
+      .runSafe(outputAlias, SRC_ALIAS, VERSION_TAG, _fixtureDeployment(SRC_ALIAS), _oneLane(lane));
+
+    assertFalse(vm.exists(path), "stale batch removed rather than left importable");
+  }
+
+  function test_run_noMatchingLanes_removesStaleBatch() public {
+    string memory outputAlias = "test/remote-config-no-matching-lanes";
+    string memory path =
+      _plantStaleBatch(outputAlias, string.concat("apply-remote-chain-config-", SRC_ALIAS, "-0x00010001"));
+
+    new ApplyRemoteChainConfigUpdatesHarness()
+      .runSafe(outputAlias, SRC_ALIAS, VERSION_TAG, _fixtureDeployment(SRC_ALIAS), new Types.LaneConfig[](0));
+
+    assertFalse(vm.exists(path), "stale batch removed rather than left importable");
   }
 }

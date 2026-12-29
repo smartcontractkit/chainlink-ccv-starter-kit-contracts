@@ -22,8 +22,9 @@ signed by whoever holds the role **at that moment**: the deployer until acceptan
 acceptance lands, drift will show pending transfers.
 
 Only one ordering is enforced anywhere: **the three deploy steps, per chain** (factory →
-resolver → verifier). Everything in the configure step writes disjoint state, can run in
-any order, and is safe to re-run.
+resolver → verifier). Everything in the configure step can run in any order and is safe
+to re-run, with one exception: to turn a lane's allowlist on, run `apply-allowlists`
+before `apply-remote-config`.
 
 ```bash
 export TAG=0x00010001    # this example's tag — pick your own; catalog it and use it on both lane endpoints
@@ -80,8 +81,8 @@ put until a later [handover](handover.md).)
 # every config file parses + lanes agree with chains, the operator files and the tag catalog
 make validate-config
 
-# per lane: selectors vs chain configs, salt identical, gasForVerification non-zero
-#   (pre-deploy it notes the missing deployment records and skips those comparisons)
+# per lane: selectors and router vs chain configs, salt identical, gasForVerification non-zero
+#   (pre-deploy it notes the missing deployment records and skips those comparisons; a record on one chain only fails)
 make parity-config LANE=sepolia-to-base_sepolia
 make parity-config LANE=base_sepolia-to-sepolia
 
@@ -140,7 +141,7 @@ configure anything on top of a diverged resolver.
 ## 3. Configure — per chain, grouped by caller
 
 Run on **each chain** (`sepolia`, then `base_sepolia`). Order within a chain does not
-matter. Each script maps to **one** privileged on-chain call and **one** role — there is
+matter, except for [turning an allowlist on](configure.md). Each script maps to **one** privileged on-chain call and **one** role — there is
 no combined script to split; the grouping below is by **who must sign**, not by script
 file.
 
@@ -246,7 +247,7 @@ export TAG=0x00010001   # same tag variable as above — substitute your own
 # factory (if factory.owner != deployer)
 make accept-owner CHAIN=sepolia TARGET=factory        RPC_URL=$SEPOLIA_RPC_URL OUTPUT_MODE=EOA
 
-# resolver (if resolver.owner != deployer — not needed when deployer was accepted in-place at deploy)
+# resolver (if resolver.roles.owner != deployer)
 make accept-owner CHAIN=sepolia TARGET=resolver       RPC_URL=$SEPOLIA_RPC_URL OUTPUT_MODE=EOA
 
 # verifier owner (if verifiers[].roles.owner != deployer)

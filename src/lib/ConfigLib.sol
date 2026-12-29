@@ -4,7 +4,10 @@ pragma solidity 0.8.26;
 // vm.serializeX accumulates into the object; only the final call returns the JSON.
 // forge-lint: disable-start(unused-return)
 
+import {PriceFeedLib} from "../price-adapters/PriceFeedLib.sol";
+import {ConfigSchemaLib} from "./ConfigSchemaLib.sol";
 import {Types} from "./Types.sol";
+import {BaseVerifier} from "@chainlink/contracts-ccip/contracts/ccvs/components/BaseVerifier.sol";
 import {FinalityCodec} from "@chainlink/contracts-ccip/contracts/libraries/FinalityCodec.sol";
 import {Vm, VmSafe} from "forge-std/Vm.sol";
 
@@ -22,6 +25,8 @@ library ConfigLib {
   string private constant OPERATOR_DIR = "config/operator/chains/";
   string private constant DEPLOYMENTS_DIR = "config/deployments/";
   string private constant OPERATOR_PATH = "config/operator.json";
+  /// @dev The implementation a verifier record names when it names none.
+  string internal constant DEFAULT_VERIFIER_CONTRACT = "CommitteeVerifier";
 
   string internal constant BARE_VERIFIER_TARGET_ERROR =
     "ConfigLib: target 'verifier' needs a versionTag - use verifier:<versionTag> (e.g. verifier:0x00010001)";
@@ -35,10 +40,8 @@ library ConfigLib {
   function readVersionTags() internal view returns (bytes4[] memory tags) {
     require(vm.exists(OPERATOR_PATH), string.concat("ConfigLib: missing ", OPERATOR_PATH));
     string memory json = vm.readFile(OPERATOR_PATH);
-    uint256 count = 0;
-    while (vm.keyExistsJson(json, string.concat(".versionTags[", vm.toString(count), "]"))) {
-      ++count;
-    }
+    ConfigSchemaLib.requireOperatorFile(json, OPERATOR_PATH);
+    uint256 count = ConfigSchemaLib.arrayLength(json, ".versionTags", OPERATOR_PATH);
     tags = new bytes4[](count);
     for (uint256 i = 0; i < count; ++i) {
       bytes4 tag = _parseVersionTag(json, string.concat(".versionTags[", vm.toString(i), "].tag"), OPERATOR_PATH);
@@ -64,7 +67,9 @@ library ConfigLib {
     string memory path
   ) internal view returns (bytes32 salt) {
     require(vm.exists(path), string.concat("ConfigLib: missing ", path));
-    salt = vm.parseJsonBytes32(vm.readFile(path), ".resolverSalt");
+    string memory json = vm.readFile(path);
+    ConfigSchemaLib.requireOperatorFile(json, path);
+    salt = vm.parseJsonBytes32(json, ".resolverSalt");
     require(
       salt != bytes32(0),
       string.concat("ConfigLib: resolverSalt in ", path, " is zero - set the repo-wide CREATE2 salt")
@@ -148,7 +153,7 @@ library ConfigLib {
     string memory path
   ) internal view returns (Types.ChainConfig memory chainConfig) {
     string memory json = vm.readFile(path);
-    _requireChainKeys(json, path);
+    ConfigSchemaLib.requireChainFile(json, path);
     chainConfig.aliasName = vm.parseJsonString(json, ".alias");
     chainConfig.chainId = vm.parseJsonUint(json, ".chainId");
     chainConfig.chainSelector = _toUint64(vm.parseUint(vm.parseJsonString(json, ".chainSelector")), ".chainSelector");
@@ -158,50 +163,13 @@ library ConfigLib {
     chainConfig.feeTokens = vm.parseJsonAddressArray(json, ".feeTokens");
   }
 
-  function _requireChainKeys(
-    string memory json,
-    string memory path
-  ) private pure {
-    string[] memory keys = vm.parseJsonKeys(json, ".");
-    for (uint256 i = 0; i < keys.length; ++i) {
-      string memory k = keys[i];
-      bool known = _stringsEqual(k, "alias") || _stringsEqual(k, "chainId") || _stringsEqual(k, "chainSelector")
-        || _stringsEqual(k, "router") || _stringsEqual(k, "rmn") || _stringsEqual(k, "feeTokens")
-        || _stringsEqual(k, "explorerAddressPath");
-      require(
-        known,
-        string.concat(
-          "ConfigLib: ",
-          path,
-          " has unknown key '",
-          k,
-          "' - keys are alias, chainId, chainSelector, router, rmn, feeTokens, explorerAddressPath"
-        )
-      );
-    }
-  }
-
   /// @dev Typed block, so the FinalityCodec encoding is generated rather than typed by hand.
-  ///      A misspelt key is rejected because it would otherwise read as full finality only.
   function _parseAllowedFinality(
     string memory json,
     string memory key,
     string memory path
   ) private view returns (Types.AllowedFinality memory finality) {
     require(vm.keyExistsJson(json, key), string.concat("ConfigLib: ", path, " has no ", key));
-    string[] memory keys = vm.parseJsonKeys(json, key);
-    for (uint256 i = 0; i < keys.length; ++i) {
-      require(
-        _stringsEqual(keys[i], "allowSafeTag") || _stringsEqual(keys[i], "minBlockDepth"),
-        string.concat(
-          "ConfigLib: allowedFinality in ",
-          path,
-          " has unknown key '",
-          keys[i],
-          "' - keys are allowSafeTag, minBlockDepth"
-        )
-      );
-    }
     if (vm.keyExistsJson(json, string.concat(key, ".allowSafeTag"))) {
       finality.allowSafeTag = vm.parseJsonBool(json, string.concat(key, ".allowSafeTag"));
     }
@@ -286,6 +254,15 @@ library ConfigLib {
   function readLane(
     string memory laneName
   ) internal view returns (Types.LaneConfig memory lane) {
+    lane = readLaneUnchecked(laneName);
+    requireLaneMatchesChains(lane);
+  }
+
+  /// @notice `readLane` without the chain-file check. For LaneParityCheck, which reports
+  ///         a selector mismatch as a finding.
+  function readLaneUnchecked(
+    string memory laneName
+  ) internal view returns (Types.LaneConfig memory lane) {
     lane = readLaneByPath(lanePath(laneName));
     require(
       _stringsEqual(lane.name, laneName),
@@ -293,20 +270,29 @@ library ConfigLib {
     );
   }
 
-  /// @notice Returns the file paths of every real lane config (skips `_template`
-  ///         and `*.example.json`). Feed each path to `readLaneByPath`.
+  /// @notice Returns the file paths of every real lane config (skips `_template`,
+  ///         `*.example.json` and `zz-scratch-*` test fixtures).
   /// @dev For callers that need "every lane touching chain X" — they filter on
   ///      `lane.source`/`lane.dest`. To fetch a single known lane, use `readLane`.
   /// @dev Sorted before returning. `vm.readDir` order is filesystem-dependent, and the
   ///      lane-iterating scripts stage every lane into ONE Safe batch, so unsorted paths
   ///      make the generated JSON byte-differ between machines and defeat batch diffing.
   function listLanes() internal view returns (string[] memory paths) {
-    Vm.DirEntry[] memory entries = vm.readDir(LANES_DIR);
+    paths = listRealJsonFiles(LANES_DIR);
+    sortPaths(paths);
+  }
+
+  /// @notice Returns the paths of the real config files directly in `dir`, in
+  ///         `vm.readDir` order (see `isRealConfigFile`).
+  function listRealJsonFiles(
+    string memory dir
+  ) internal view returns (string[] memory paths) {
+    Vm.DirEntry[] memory entries = vm.readDir(dir);
     string[] memory buf = new string[](entries.length);
     uint256 n = 0;
     for (uint256 i = 0; i < entries.length; ++i) {
       string memory p = entries[i].path;
-      if (_hasSuffix(p, ".json") && !_contains(p, "_template") && !_contains(p, ".example.")) {
+      if (isRealConfigFile(p)) {
         buf[n++] = p;
       }
     }
@@ -315,8 +301,17 @@ library ConfigLib {
     for (uint256 i = 0; i < n; ++i) {
       paths[i] = buf[i];
     }
+  }
 
-    sortPaths(paths);
+  /// @notice True when the file name of `path` (the text after its last '/') ends in
+  ///         `.json`, does not start with `_template` or `zz-scratch-`, and does not end
+  ///         in `.example.json`. Folder names in `path` are not looked at.
+  function isRealConfigFile(
+    string memory path
+  ) internal pure returns (bool) {
+    string memory name = _fileName(path);
+    return _hasSuffix(name, ".json") && !_hasPrefix(name, "_template") && !_hasSuffix(name, ".example.json")
+      && !_hasPrefix(name, "zz-scratch-");
   }
 
   /// @notice Sorts byte-wise lexicographically, in place. Insertion sort: the input is a
@@ -335,12 +330,166 @@ library ConfigLib {
     }
   }
 
-  /// @notice Every lane in `config/operator/lanes/`, parsed.
+  /// @notice Every lane in `config/operator/lanes/`, parsed and checked against its chain
+  ///         files (see `readLanesByPaths`). Reverts when two files declare the same
+  ///         direction (see `requireUniqueDirections`).
   function readLanes() internal view returns (Types.LaneConfig[] memory lanes) {
     string[] memory paths = listLanes();
+    lanes = readLanesByPaths(paths);
+    requireUniqueDirections(lanes, paths);
+  }
+
+  /// @notice The lanes that name `aliasName` as their source or dest, by alias or by chain
+  ///         selector, parsed, without the chain-file or same-direction checks. For
+  ///         DriftCheck, which reports both as drift.
+  function readLanesForChain(
+    string memory aliasName
+  ) internal view returns (Types.LaneConfig[] memory lanes) {
+    string[] memory paths = listLanesForChain(aliasName);
     lanes = new Types.LaneConfig[](paths.length);
     for (uint256 i = 0; i < paths.length; ++i) {
       lanes[i] = readLaneByPath(paths[i]);
+    }
+  }
+
+  /// @notice The `listLanes()` paths whose lane names `aliasName` as its source or dest, by
+  ///         alias or by the chain selector in `aliasName`'s chain file.
+  function listLanesForChain(
+    string memory aliasName
+  ) internal view returns (string[] memory) {
+    return lanesForChain(listLanes(), aliasName, readChain(aliasName).chainSelector);
+  }
+
+  /// @notice The `paths` whose lane names the chain as its source or dest, by `aliasName` or
+  ///         by `chainSelector`, in the same order. Reads only the aliases and chain
+  ///         selectors of each file, reverts naming a file that lacks an alias, and treats a
+  ///         chain selector that is missing or not a number as no match.
+  function lanesForChain(
+    string[] memory paths,
+    string memory aliasName,
+    uint64 chainSelector
+  ) internal view returns (string[] memory forChain) {
+    string[] memory buf = new string[](paths.length);
+    uint256 n = 0;
+    for (uint256 i = 0; i < paths.length; ++i) {
+      string memory json = vm.readFile(paths[i]);
+      require(
+        vm.keyExistsJson(json, ".source.alias") && vm.keyExistsJson(json, ".dest.alias"),
+        string.concat("ConfigLib: ", paths[i], " has no source.alias or no dest.alias")
+      );
+      if (
+        _stringsEqual(vm.parseJsonString(json, ".source.alias"), aliasName)
+          || _stringsEqual(vm.parseJsonString(json, ".dest.alias"), aliasName)
+          || _hasChainSelector(json, ".source.chainSelector", chainSelector)
+          || _hasChainSelector(json, ".dest.chainSelector", chainSelector)
+      ) {
+        buf[n++] = paths[i];
+      }
+    }
+
+    forChain = new string[](n);
+    for (uint256 i = 0; i < n; ++i) {
+      forChain[i] = buf[i];
+    }
+  }
+
+  /// @dev True when `key` parses as `chainSelector` the way `readLaneByPath` parses it. A
+  ///      missing key or a value that does not parse is false.
+  function _hasChainSelector(
+    string memory json,
+    string memory key,
+    uint64 chainSelector
+  ) private pure returns (bool) {
+    try vm.parseJsonString(json, key) returns (string memory text) {
+      try vm.parseUint(text) returns (uint256 value) {
+        return value == chainSelector;
+      } catch {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  /// @notice The lanes at `paths`, parsed, each checked with `requireLaneMatchesChains`.
+  function readLanesByPaths(
+    string[] memory paths
+  ) internal view returns (Types.LaneConfig[] memory lanes) {
+    lanes = new Types.LaneConfig[](paths.length);
+    for (uint256 i = 0; i < paths.length; ++i) {
+      lanes[i] = readLaneByPath(paths[i]);
+      requireLaneMatchesChains(lanes[i]);
+    }
+  }
+
+  /// @notice Reverts unless each end of `lane` carries the chainSelector of the chain
+  ///         file its alias names (see `requireEndpointSelectorMatchesChain`).
+  function requireLaneMatchesChains(
+    Types.LaneConfig memory lane
+  ) internal view {
+    requireEndpointSelectorMatchesChain(lane.name, lane.source, "source");
+    requireEndpointSelectorMatchesChain(lane.name, lane.dest, "dest");
+  }
+
+  /// @notice True when the chain file of `endpoint.aliasName` exists and carries
+  ///         `endpoint.chainSelector`.
+  function endpointMatchesChain(
+    Types.LaneEndpoint memory endpoint
+  ) internal view returns (bool) {
+    string memory path = chainPath(endpoint.aliasName);
+    return vm.exists(path) && readChainByPath(path).chainSelector == endpoint.chainSelector;
+  }
+
+  /// @notice Reverts unless `endpoint.chainSelector` equals the chainSelector in the chain
+  ///         file of `endpoint.aliasName`. Reverts too when that chain file is missing.
+  /// @param laneName The lane the endpoint belongs to, named in the revert.
+  /// @param side     "source" or "dest", named in the revert.
+  function requireEndpointSelectorMatchesChain(
+    string memory laneName,
+    Types.LaneEndpoint memory endpoint,
+    string memory side
+  ) internal view {
+    string memory path = chainPath(endpoint.aliasName);
+    require(vm.exists(path), string.concat("ConfigLib: lane ", laneName, " ", side, " has no chain config at ", path));
+    require(
+      readChainByPath(path).chainSelector == endpoint.chainSelector,
+      string.concat(
+        "ConfigLib: lane ",
+        laneName,
+        " ",
+        side,
+        " chainSelector does not match ",
+        path,
+        " - the chain file is API-synced; fix the lane"
+      )
+    );
+  }
+
+  /// @notice True when two lanes describe the same direction: the same aliases at both
+  ///         ends, or the same selectors at both ends. Tags do not matter.
+  function sameDirection(
+    Types.LaneConfig memory a,
+    Types.LaneConfig memory b
+  ) internal pure returns (bool) {
+    return (_stringsEqual(a.source.aliasName, b.source.aliasName) && _stringsEqual(a.dest.aliasName, b.dest.aliasName))
+      || (a.source.chainSelector == b.source.chainSelector && a.dest.chainSelector == b.dest.chainSelector);
+  }
+
+  /// @notice Reverts when two lanes describe the same direction, naming both files.
+  /// @param paths The file each lane was read from, index for index.
+  function requireUniqueDirections(
+    Types.LaneConfig[] memory lanes,
+    string[] memory paths
+  ) internal pure {
+    for (uint256 i = 0; i < lanes.length; ++i) {
+      for (uint256 j = i + 1; j < lanes.length; ++j) {
+        require(
+          !sameDirection(lanes[i], lanes[j]),
+          string.concat(
+            "ConfigLib: ", paths[i], " and ", paths[j], " declare the same direction - one file per directed lane"
+          )
+        );
+      }
     }
   }
 
@@ -355,8 +504,20 @@ library ConfigLib {
   }
 
   /// @notice Every lane paired with its source's committee, for the scripts that need both.
-  function readLaneCommittees() internal view returns (Types.LaneCommittee[] memory paired) {
-    Types.LaneConfig[] memory lanes = readLanes();
+  function readLaneCommittees() internal view returns (Types.LaneCommittee[] memory) {
+    return _pairCommittees(readLanes());
+  }
+
+  /// @notice `readLaneCommittees` over `readLanesForChain`. For DriftCheck only.
+  function readLaneCommitteesForChain(
+    string memory aliasName
+  ) internal view returns (Types.LaneCommittee[] memory) {
+    return _pairCommittees(readLanesForChain(aliasName));
+  }
+
+  function _pairCommittees(
+    Types.LaneConfig[] memory lanes
+  ) private view returns (Types.LaneCommittee[] memory paired) {
     paired = new Types.LaneCommittee[](lanes.length);
     for (uint256 i = 0; i < lanes.length; ++i) {
       paired[i] = Types.LaneCommittee({lane: lanes[i], committee: committeeFor(lanes[i])});
@@ -367,6 +528,7 @@ library ConfigLib {
     string memory path
   ) internal view returns (Types.LaneConfig memory lane) {
     string memory json = vm.readFile(path);
+    ConfigSchemaLib.requireLaneFile(json, path);
     lane.name = vm.parseJsonString(json, ".name");
 
     lane.source.aliasName = vm.parseJsonString(json, ".source.alias");
@@ -423,6 +585,58 @@ library ConfigLib {
 
     lane.allowlist.allowlistEnabled = vm.parseJsonBool(json, ".allowlist.allowlistEnabled");
     lane.allowlist.allowedSenders = vm.parseJsonAddressArray(json, ".allowlist.allowedSenders");
+    string memory allowlistErr = allowlistError(lane.allowlist);
+    require(bytes(allowlistErr).length == 0, string.concat("ConfigLib: ", allowlistErr, " in ", path));
+  }
+
+  /// @notice Every rule `allowlist` breaks, joined by "; ", or "" when it breaks none:
+  ///         senders need allowlistEnabled, and no sender is zero or listed twice.
+  function allowlistError(
+    Types.AllowlistConfig memory allowlist
+  ) internal pure returns (string memory err) {
+    address[] memory senders = allowlist.allowedSenders;
+    if (senders.length > 0 && !allowlist.allowlistEnabled) {
+      err = _appendError(err, "allowedSenders requires allowlistEnabled=true");
+    }
+    for (uint256 i = 0; i < senders.length; ++i) {
+      if (senders[i] == address(0)) {
+        err = _appendError(err, "zero address in .allowlist.allowedSenders");
+      }
+      for (uint256 j = i + 1; j < senders.length; ++j) {
+        if (senders[i] == senders[j]) {
+          err = _appendError(
+            err, string.concat("duplicate address ", vm.toString(senders[i]), " in .allowlist.allowedSenders")
+          );
+        }
+      }
+    }
+  }
+
+  function _appendError(
+    string memory err,
+    string memory item
+  ) private pure returns (string memory) {
+    return bytes(err).length == 0 ? item : string.concat(err, "; ", item);
+  }
+
+  /// @notice Why `lane`'s router is not its source chain's router, or "" when it is. An
+  ///         explicit zero (a paused lane) is never an error.
+  function laneRouterError(
+    Types.LaneConfig memory lane,
+    Types.ChainConfig memory sourceChain
+  ) internal pure returns (string memory) {
+    if (lane.remote.router == address(0) || lane.remote.router == sourceChain.router) return "";
+    return string.concat(
+      "lane ",
+      lane.name,
+      " router ",
+      vm.toString(lane.remote.router),
+      " is not the router in ",
+      chainPath(lane.source.aliasName),
+      " (",
+      vm.toString(sourceChain.router),
+      ") - delete remoteChainConfig.router to inherit it, or set it to 0x0 to pause the lane"
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -434,10 +648,13 @@ library ConfigLib {
     return string.concat(OPERATOR_DIR, aliasName, ".json");
   }
 
+  /// @notice Operator config of `aliasName`. Reverts when the file declares another alias.
   function readOperator(
     string memory aliasName
-  ) internal view returns (Types.OperatorConfig memory) {
-    return readOperatorByPath(operatorPath(aliasName));
+  ) internal view returns (Types.OperatorConfig memory operator) {
+    string memory path = operatorPath(aliasName);
+    operator = readOperatorByPath(path);
+    _requireAlias(operator.aliasName, aliasName, path);
   }
 
   /// @notice Operator config, or a zeroed struct if the file does not exist. Lets optional
@@ -445,8 +662,7 @@ library ConfigLib {
   function readOperatorOrEmpty(
     string memory aliasName
   ) internal view returns (Types.OperatorConfig memory operator) {
-    string memory path = operatorPath(aliasName);
-    if (vm.exists(path)) return readOperatorByPath(path);
+    if (vm.exists(operatorPath(aliasName))) return readOperator(aliasName);
     operator.aliasName = aliasName;
   }
 
@@ -454,13 +670,11 @@ library ConfigLib {
     string memory path
   ) internal view returns (Types.OperatorConfig memory operator) {
     string memory json = vm.readFile(path);
+    ConfigSchemaLib.requireOperatorChainFile(json, path);
     operator.aliasName = vm.parseJsonString(json, ".alias");
 
     // Absent array == no verifiers declared yet (factory-only chains).
-    uint256 count = 0;
-    while (vm.keyExistsJson(json, _verifierConfigKey(count, ""))) {
-      ++count;
-    }
+    uint256 count = ConfigSchemaLib.arrayLength(json, ".verifiers", path);
     operator.verifiers = new Types.VerifierConfig[](count);
     for (uint256 i = 0; i < count; ++i) {
       bytes4 tag = _parseVersionTag(json, _verifierConfigKey(i, ".versionTag"), path);
@@ -474,7 +688,8 @@ library ConfigLib {
       operator.verifiers[i].allowedFinality =
         _parseAllowedFinality(json, _verifierConfigKey(i, ".allowedFinality"), path);
       operator.verifiers[i].storageLocations = vm.parseJsonStringArray(json, _verifierConfigKey(i, ".storageLocations"));
-      operator.verifiers[i].signatureConfig = _parseSignatureConfig(json, _verifierConfigKey(i, ".signatureConfig"));
+      operator.verifiers[i].signatureConfig =
+        _parseSignatureConfig(json, _verifierConfigKey(i, ".signatureConfig"), path);
       operator.verifiers[i].roles = Types.VerifierRoles({
         owner: vm.parseJsonAddress(json, _verifierConfigKey(i, ".roles.owner")),
         storageLocationsAdmin: vm.parseJsonAddress(json, _verifierConfigKey(i, ".roles.storageLocationsAdmin")),
@@ -493,14 +708,185 @@ library ConfigLib {
         string.concat("ConfigLib: zero address in factory.allowlist in ", path)
       );
     }
+    _requireNoDuplicates(operator.factory.roles.allowlist, ".factory.roles.allowlist", path);
+
+    // Absent array == no price adapters declared (chains without a bps verifier).
+    count = ConfigSchemaLib.arrayLength(json, ".priceAdapters", path);
+    operator.priceAdapters = new Types.PriceAdapterConfig[](count);
+    for (uint256 i = 0; i < count; ++i) {
+      Types.PriceAdapterConfig memory a = _parsePriceAdapterConfig(json, _adapterConfigKey(i, ""), path);
+      for (uint256 j = 0; j < i; ++j) {
+        require(
+          operator.priceAdapters[j].token != a.token,
+          string.concat("ConfigLib: duplicate priceAdapters token ", vm.toString(a.token), " in ", path)
+        );
+      }
+      operator.priceAdapters[i] = a;
+    }
+  }
+
+  function _adapterConfigKey(
+    uint256 index,
+    string memory field
+  ) private pure returns (string memory) {
+    return string.concat(".priceAdapters[", vm.toString(index), "]", field);
+  }
+
+  string internal constant L1_PRICE_ADAPTER = "WstETHUSDPriceAdapter";
+  string internal constant L2_PRICE_ADAPTER = "WstETHUSDL2PriceAdapter";
+
+  /// @dev One declared adapter. Strict both ways: every key its `contract` takes must be
+  ///      present (a missing feed must not read as address(0)), and any other key is
+  ///      rejected (an L2-only key on an L1 adapter is a mistake, not a no-op).
+  function _parsePriceAdapterConfig(
+    string memory json,
+    string memory key,
+    string memory path
+  ) private view returns (Types.PriceAdapterConfig memory a) {
+    a.contractName = vm.parseJsonString(json, string.concat(key, ".contract"));
+    bool isL2 = _stringsEqual(a.contractName, L2_PRICE_ADAPTER);
+    require(
+      isL2 || _stringsEqual(a.contractName, L1_PRICE_ADAPTER),
+      string.concat(
+        "ConfigLib: ",
+        key,
+        ".contract '",
+        a.contractName,
+        "' in ",
+        path,
+        " - must be ",
+        L1_PRICE_ADAPTER,
+        " or ",
+        L2_PRICE_ADAPTER
+      )
+    );
+
+    ConfigSchemaLib.requireKeys(
+      json, key, isL2 ? ConfigSchemaLib.L2_PRICE_ADAPTER_KEYS : ConfigSchemaLib.L1_PRICE_ADAPTER_KEYS, path
+    );
+
+    a.token = _requiredAddress(json, key, "token", path);
+    a.usdFeed = _requiredAddress(json, key, "usdFeed", path);
+    a.usdMaxStaleness = _requiredUint(json, key, "usdMaxStaleness", path);
+    if (isL2) {
+      a.rateFeed = _requiredAddress(json, key, "rateFeed", path);
+      a.rateMaxStaleness = _requiredUint(json, key, "rateMaxStaleness", path);
+      a.gracePeriod = _requiredUint(json, key, "gracePeriod", path);
+      a.sequencerUptimeFeed = _sequencerUptimeFeed(json, key, a.gracePeriod, path);
+    }
+  }
+
+  /// @dev Both keys stay required. A zero `sequencerUptimeFeed` disables the adapter's
+  ///      sequencer check, and only together with `gracePeriod: 0`: the same explicit
+  ///      pair the constructor demands, rejected here with a hint instead of a bare revert.
+  function _sequencerUptimeFeed(
+    string memory json,
+    string memory key,
+    uint256 gracePeriod,
+    string memory path
+  ) private view returns (address value) {
+    string memory full = string.concat(key, ".sequencerUptimeFeed");
+    require(vm.keyExistsJson(json, full), string.concat("ConfigLib: missing ", full, " in ", path));
+    value = vm.parseJsonAddress(json, full);
+    require(
+      value != address(0) || gracePeriod == 0,
+      string.concat(
+        "ConfigLib: zero address at ",
+        full,
+        " in ",
+        path,
+        " - to deploy without a sequencer check set ",
+        key,
+        ".gracePeriod to 0 as well"
+      )
+    );
+    // With a feed, the adapter constructor reverts InvalidGracePeriod outside these bounds.
+    require(
+      value == address(0)
+        || (gracePeriod >= PriceFeedLib.GRACE_PERIOD_MIN && gracePeriod <= PriceFeedLib.GRACE_PERIOD_MAX),
+      string.concat(
+        "ConfigLib: ",
+        key,
+        ".gracePeriod ",
+        vm.toString(gracePeriod),
+        " in ",
+        path,
+        " must be in [",
+        vm.toString(PriceFeedLib.GRACE_PERIOD_MIN),
+        ", ",
+        vm.toString(PriceFeedLib.GRACE_PERIOD_MAX),
+        "] seconds while a sequencerUptimeFeed is set"
+      )
+    );
+  }
+
+  function _requiredAddress(
+    string memory json,
+    string memory key,
+    string memory field,
+    string memory path
+  ) private view returns (address value) {
+    string memory full = string.concat(key, ".", field);
+    require(vm.keyExistsJson(json, full), string.concat("ConfigLib: missing ", full, " in ", path));
+    value = vm.parseJsonAddress(json, full);
+    require(value != address(0), string.concat("ConfigLib: zero address at ", full, " in ", path));
+  }
+
+  function _requiredUint(
+    string memory json,
+    string memory key,
+    string memory field,
+    string memory path
+  ) private view returns (uint256) {
+    string memory full = string.concat(key, ".", field);
+    require(vm.keyExistsJson(json, full), string.concat("ConfigLib: missing ", full, " in ", path));
+    return vm.parseJsonUint(json, full);
+  }
+
+  /// @notice The adapter declared for `token`. Reverts when none is: the declaration is
+  ///         intent and precedes the deploy, so write it first.
+  function priceAdapterConfigByToken(
+    Types.OperatorConfig memory operator,
+    address token
+  ) internal pure returns (Types.PriceAdapterConfig memory) {
+    for (uint256 i = 0; i < operator.priceAdapters.length; ++i) {
+      if (operator.priceAdapters[i].token == token) return operator.priceAdapters[i];
+    }
+    revert(
+      string.concat(
+        "ConfigLib: no priceAdapters entry for token ",
+        vm.toString(token),
+        " in ",
+        operatorPath(operator.aliasName),
+        " - declare it before deploying"
+      )
+    );
   }
 
   function _parseSignatureConfig(
     string memory json,
-    string memory key
+    string memory key,
+    string memory path
   ) private pure returns (Types.SignatureConfig memory config) {
     config.threshold = _toUint8(vm.parseJsonUint(json, string.concat(key, ".threshold")), key);
-    config.signers = vm.parseJsonAddressArray(json, string.concat(key, ".signers"));
+    string memory signersKey = string.concat(key, ".signers");
+    config.signers = vm.parseJsonAddressArray(json, signersKey);
+    _requireNoDuplicates(config.signers, signersKey, path);
+  }
+
+  /// @notice Reverts when `list` holds the same address twice.
+  function _requireNoDuplicates(
+    address[] memory list,
+    string memory key,
+    string memory path
+  ) private pure {
+    for (uint256 i = 0; i < list.length; ++i) {
+      for (uint256 j = i + 1; j < list.length; ++j) {
+        if (list[i] == list[j]) {
+          revert(string.concat("ConfigLib: duplicate address ", vm.toString(list[i]), " in ", key, " in ", path));
+        }
+      }
+    }
   }
 
   function _verifierConfigKey(
@@ -573,6 +959,19 @@ library ConfigLib {
     revert(_unknownTarget(target));
   }
 
+  /// @notice The one spelling of a target: `verifier:` plus the lowercase 0x-prefixed tag,
+  ///         `resolver` or `factory`. Every spelling `targetAddress` accepts for the same
+  ///         contract (`0x0001000A`, `0x0001000a`, `0001000a`) maps to the same string, so
+  ///         batch file names built from it replace or clear each other.
+  function canonicalTarget(
+    string memory target
+  ) internal pure returns (string memory) {
+    if (_stringsEqual(target, "verifier")) revert(BARE_VERIFIER_TARGET_ERROR);
+    if (_hasPrefix(target, "verifier:")) return string.concat("verifier:", tagToString(_tagSuffix(target)));
+    if (_stringsEqual(target, "resolver") || _stringsEqual(target, "factory")) return target;
+    revert(_unknownTarget(target));
+  }
+
   function _unknownTarget(
     string memory target
   ) private pure returns (string memory) {
@@ -600,6 +999,18 @@ library ConfigLib {
     return keccak256(bytes(left)) == keccak256(bytes(right));
   }
 
+  /// @dev Reverts when the alias a file declares is not the alias it was read for.
+  function _requireAlias(
+    string memory declared,
+    string memory aliasName,
+    string memory path
+  ) private pure {
+    require(
+      _stringsEqual(declared, aliasName),
+      string.concat("ConfigLib: ", path, " declares alias '", declared, "' (must equal the filename)")
+    );
+  }
+
   // --------------------------------------------------------------------------
   //  deployments (addresses + deploy params; written by the deploy scripts)
   // --------------------------------------------------------------------------
@@ -609,16 +1020,20 @@ library ConfigLib {
     return string.concat(DEPLOYMENTS_DIR, aliasName, ".json");
   }
 
+  /// @notice Deployment record of `aliasName`. Reverts when the file declares another alias.
   function readDeployment(
     string memory aliasName
-  ) internal view returns (Types.Deployment memory) {
-    return readDeploymentByPath(deploymentPath(aliasName));
+  ) internal view returns (Types.Deployment memory deployment) {
+    string memory path = deploymentPath(aliasName);
+    deployment = readDeploymentByPath(path);
+    _requireAlias(deployment.aliasName, aliasName, path);
   }
 
   function readDeploymentByPath(
     string memory path
   ) internal view returns (Types.Deployment memory deployment) {
     string memory json = vm.readFile(path);
+    ConfigSchemaLib.requireDeploymentFile(json, path);
     deployment.aliasName = vm.parseJsonString(json, ".alias");
     // Parsed strictly: every save writes the factory and resolver blocks, zeroed while
     // that contract is not deployed, so a missing key means a malformed record and must
@@ -639,11 +1054,17 @@ library ConfigLib {
       deployment.resolverParams.encodedArgs = vm.parseJsonBytes(json, ".resolver.encodedArgs");
     }
 
-    // Absent array == nothing deployed yet (records are written one contract at a time).
-    uint256 count = 0;
-    while (vm.keyExistsJson(json, _verifierEntryKey(count, ""))) {
-      ++count;
+    // Lenient: records written before the block existed have no BatchPrecondition, which
+    // is exactly what an absent block reads as.
+    if (vm.keyExistsJson(json, ".batchPrecondition.address")) {
+      deployment.batchPrecondition = vm.parseJsonAddress(json, ".batchPrecondition.address");
+      if (deployment.batchPrecondition != address(0)) {
+        deployment.batchPreconditionSalt = vm.parseJsonBytes32(json, ".batchPrecondition.salt");
+      }
     }
+
+    // Absent array == nothing deployed yet (records are written one contract at a time).
+    uint256 count = ConfigSchemaLib.arrayLength(json, ".verifiers", path);
     deployment.verifiers = new Types.VerifierDeployment[](count);
     for (uint256 i = 0; i < count; ++i) {
       bytes4 tag = _parseVersionTag(json, _verifierEntryKey(i, ".versionTag"), path);
@@ -657,6 +1078,11 @@ library ConfigLib {
       }
       deployment.verifiers[i].versionTag = tag;
       deployment.verifiers[i].addr = addr;
+      // Lenient on purpose, unlike the args below: records written before the key existed
+      // all describe a plain CommitteeVerifier, so an absent key reads as exactly that.
+      string memory contractKey = _verifierEntryKey(i, ".contract");
+      deployment.verifiers[i].contractName =
+        verifierContractName(vm.keyExistsJson(json, contractKey) ? vm.parseJsonString(json, contractKey) : "");
       // Parsed strictly like the blocks above: DeployVerifier writes every entry
       // complete, so a missing key means a malformed record.
       deployment.verifiers[i].feeAggregator = vm.parseJsonAddress(json, _verifierEntryKey(i, ".args.feeAggregator"));
@@ -666,6 +1092,62 @@ library ConfigLib {
       deployment.verifiers[i].rmn = vm.parseJsonAddress(json, _verifierEntryKey(i, ".args.rmn"));
       deployment.verifiers[i].encodedArgs = vm.parseJsonBytes(json, _verifierEntryKey(i, ".encodedArgs"));
     }
+
+    // Absent array == none deployed (and records written before the key existed).
+    count = ConfigSchemaLib.arrayLength(json, ".priceAdapters", path);
+    deployment.priceAdapters = new Types.PriceAdapterDeployment[](count);
+    for (uint256 i = 0; i < count; ++i) {
+      Types.PriceAdapterDeployment memory d = deployment.priceAdapters[i];
+      d.addr = vm.parseJsonAddress(json, _adapterEntryKey(i, ".address"));
+      require(d.addr != address(0), string.concat("ConfigLib: zero price adapter address in ", path));
+      // A token may repeat (every adapter deployed for it is kept); an address may not.
+      for (uint256 j = 0; j < i; ++j) {
+        require(
+          deployment.priceAdapters[j].addr != d.addr,
+          string.concat("ConfigLib: duplicate price adapter address ", vm.toString(d.addr), " in ", path)
+        );
+      }
+      // Parsed strictly: the writer emits every args key, zero where unused.
+      Types.PriceAdapterConfig memory a = d.args;
+      a.contractName = vm.parseJsonString(json, _adapterEntryKey(i, ".contract"));
+      a.token = vm.parseJsonAddress(json, _adapterEntryKey(i, ".args.token"));
+      a.rateFeed = vm.parseJsonAddress(json, _adapterEntryKey(i, ".args.rateFeed"));
+      a.usdFeed = vm.parseJsonAddress(json, _adapterEntryKey(i, ".args.usdFeed"));
+      a.rateMaxStaleness = vm.parseJsonUint(json, _adapterEntryKey(i, ".args.rateMaxStaleness"));
+      a.usdMaxStaleness = vm.parseJsonUint(json, _adapterEntryKey(i, ".args.usdMaxStaleness"));
+      a.sequencerUptimeFeed = vm.parseJsonAddress(json, _adapterEntryKey(i, ".args.sequencerUptimeFeed"));
+      a.gracePeriod = vm.parseJsonUint(json, _adapterEntryKey(i, ".args.gracePeriod"));
+      d.encodedArgs = vm.parseJsonBytes(json, _adapterEntryKey(i, ".encodedArgs"));
+    }
+  }
+
+  function _adapterEntryKey(
+    uint256 index,
+    string memory field
+  ) private pure returns (string memory) {
+    return string.concat(".priceAdapters[", vm.toString(index), "]", field);
+  }
+
+  /// @notice True when the record lists a price adapter for `token`.
+  function hasPriceAdapterFor(
+    Types.Deployment memory deployment,
+    address token
+  ) internal pure returns (bool) {
+    for (uint256 i = 0; i < deployment.priceAdapters.length; ++i) {
+      if (deployment.priceAdapters[i].args.token == token) return true;
+    }
+    return false;
+  }
+
+  /// @notice True when an entry before `index` in the record prices the same token.
+  function priceAdapterTokenSeenBefore(
+    Types.Deployment memory deployment,
+    uint256 index
+  ) internal pure returns (bool) {
+    for (uint256 i = 0; i < index; ++i) {
+      if (deployment.priceAdapters[i].args.token == deployment.priceAdapters[index].args.token) return true;
+    }
+    return false;
   }
 
   function _verifierEntryKey(
@@ -673,6 +1155,14 @@ library ConfigLib {
     string memory field
   ) private pure returns (string memory) {
     return string.concat(".verifiers[", vm.toString(index), "]", field);
+  }
+
+  /// @notice The implementation a verifier entry names, with an unset name meaning the
+  ///         stock CommitteeVerifier (the only implementation before the field existed).
+  function verifierContractName(
+    string memory contractName
+  ) internal pure returns (string memory) {
+    return bytes(contractName).length == 0 ? DEFAULT_VERIFIER_CONTRACT : contractName;
   }
 
   /// @notice The verifier deployed for `tag`. Reverts when that tag is not
@@ -695,6 +1185,53 @@ library ConfigLib {
     );
   }
 
+  /// @notice The verifier recorded for `tag`, after checking on-chain that it has code and
+  ///         that its immutable `versionTag()` is `tag`. Reverts otherwise.
+  function liveVerifierByTag(
+    Types.Deployment memory deployment,
+    bytes4 tag
+  ) internal view returns (address verifier) {
+    verifier = verifierByTag(deployment, tag);
+    string memory label = string.concat(
+      "ConfigLib: verifier ", vm.toString(verifier), " recorded for ", tagToString(tag), " on ", deployment.aliasName
+    );
+    require(verifier.code.length != 0, string.concat(label, " has no code - deploy never landed, or wrong --rpc-url?"));
+    (bool ok, bytes memory ret) = verifier.staticcall(abi.encodeCall(BaseVerifier.versionTag, ()));
+    require(ok && ret.length == 32, string.concat(label, " does not answer versionTag() - not a verifier"));
+    bytes4 onChain = abi.decode(ret, (bytes4));
+    require(onChain == tag, string.concat(label, " reports versionTag ", tagToString(onChain)));
+  }
+
+  /// @notice Reverts unless the chain's CREATE2 factory is recorded and deployed. Every
+  ///         deploy after BootstrapFactory calls this before broadcasting: the factory must
+  ///         be the shared deployer's FIRST transaction (nonce 0) on each chain for its
+  ///         address, and the resolver's, to match the fleet. Any other deploy sent first
+  ///         consumes nonce 0 and loses that parity for good.
+  function requireFactoryBootstrapped(
+    Types.Deployment memory deployment,
+    string memory caller
+  ) internal view {
+    require(
+      deployment.factory != address(0),
+      string.concat(
+        caller,
+        ": no factory recorded for ",
+        deployment.aliasName,
+        " - run make bootstrap-factory first. It must be the deployer's first transaction (nonce 0) on the"
+        " chain, and this deploy would use that nonce up, breaking cross-chain address parity for good"
+      )
+    );
+    require(
+      deployment.factory.code.length != 0,
+      string.concat(
+        caller,
+        ": no code at the recorded factory ",
+        vm.toString(deployment.factory),
+        " - wrong --rpc-url, or a stale record?"
+      )
+    );
+  }
+
   function hasVerifierTag(
     Types.Deployment memory deployment,
     bytes4 tag
@@ -710,8 +1247,7 @@ library ConfigLib {
   function readDeploymentOrEmpty(
     string memory aliasName
   ) internal view returns (Types.Deployment memory deployment) {
-    string memory path = deploymentPath(aliasName);
-    if (vm.exists(path)) return readDeploymentByPath(path);
+    if (vm.exists(deploymentPath(aliasName))) return readDeployment(aliasName);
     deployment.aliasName = aliasName;
   }
 
@@ -733,8 +1269,9 @@ library ConfigLib {
 
   /// @notice Persist a deployment record to an explicit path (used by tests).
   /// @dev Whole-file replacement, so a deploy script must read the record first and set
-  ///      only its own contract's block. Redeploying a contract OVERRIDES its block; a
-  ///      config edit alone never reaches this path.
+  ///      only its own contract's block. A deploy script reverts over a block already on
+  ///      record unless its ALLOW_*_REPLACE waiver is set; a config edit alone never
+  ///      reaches this path.
   function writeDeploymentByPath(
     string memory path,
     Types.Deployment memory deployment
@@ -746,6 +1283,10 @@ library ConfigLib {
     for (uint256 i = 0; i < deployment.verifiers.length; ++i) {
       entries = string.concat(entries, i == 0 ? "" : ",", _serializeVerifierEntry(deployment.verifiers[i], i));
     }
+    string memory adapters = "";
+    for (uint256 i = 0; i < deployment.priceAdapters.length; ++i) {
+      adapters = string.concat(adapters, i == 0 ? "" : ",", _serializeAdapterEntry(deployment.priceAdapters[i], i));
+    }
     string memory json = string.concat(
       "{\"alias\":\"",
       deployment.aliasName,
@@ -755,7 +1296,11 @@ library ConfigLib {
       _serializeResolver(deployment.resolver, deployment.resolverParams),
       ",\"verifiers\":[",
       entries,
-      "]}"
+      "],\"priceAdapters\":[",
+      adapters,
+      "],\"batchPrecondition\":",
+      _serializeBatchPrecondition(deployment.batchPrecondition, deployment.batchPreconditionSalt),
+      "}"
     );
     vm.writeJson(json, path);
   }
@@ -793,6 +1338,17 @@ library ConfigLib {
     return vm.serializeBytes(objectKey, "encodedArgs", params.encodedArgs);
   }
 
+  /// @dev Written on every save like the factory and resolver blocks, zeroed until deployed.
+  function _serializeBatchPrecondition(
+    address deployedAddress,
+    bytes32 salt
+  ) private returns (string memory) {
+    string memory objectKey = "ccv_deployment_batch_precondition";
+    vm.serializeAddress(objectKey, "address", deployedAddress);
+    // No constructor arguments: the salt alone fixes the CREATE2 address.
+    return vm.serializeBytes32(objectKey, "salt", salt);
+  }
+
   /// @dev The objectKey carries the array index: the serializer keeps one in-memory
   ///      object per key for the whole run, so entries sharing a key would bleed fields
   ///      into each other.
@@ -808,6 +1364,31 @@ library ConfigLib {
 
     string memory objectKey = string.concat("ccv_deployment_verifier_", vm.toString(index));
     vm.serializeString(objectKey, "versionTag", tagToString(entry.versionTag));
+    vm.serializeAddress(objectKey, "address", entry.addr);
+    vm.serializeString(objectKey, "contract", verifierContractName(entry.contractName));
+    vm.serializeString(objectKey, "args", argsJson);
+    return vm.serializeBytes(objectKey, "encodedArgs", entry.encodedArgs);
+  }
+
+  /// @dev Every args key is written for every adapter, zero where that contract does not
+  ///      take it: a conditionally-emitted key would bleed between records in one run
+  ///      (see _serializeFactory), and the reader parses them all strictly.
+  function _serializeAdapterEntry(
+    Types.PriceAdapterDeployment memory entry,
+    uint256 index
+  ) private returns (string memory) {
+    Types.PriceAdapterConfig memory a = entry.args;
+    string memory argsKey = string.concat("ccv_deployment_adapter_args_", vm.toString(index));
+    vm.serializeAddress(argsKey, "token", a.token);
+    vm.serializeAddress(argsKey, "rateFeed", a.rateFeed);
+    vm.serializeAddress(argsKey, "usdFeed", a.usdFeed);
+    vm.serializeUint(argsKey, "rateMaxStaleness", a.rateMaxStaleness);
+    vm.serializeUint(argsKey, "usdMaxStaleness", a.usdMaxStaleness);
+    vm.serializeAddress(argsKey, "sequencerUptimeFeed", a.sequencerUptimeFeed);
+    string memory argsJson = vm.serializeUint(argsKey, "gracePeriod", a.gracePeriod);
+
+    string memory objectKey = string.concat("ccv_deployment_adapter_", vm.toString(index));
+    vm.serializeString(objectKey, "contract", a.contractName);
     vm.serializeAddress(objectKey, "address", entry.addr);
     vm.serializeString(objectKey, "args", argsJson);
     return vm.serializeBytes(objectKey, "encodedArgs", entry.encodedArgs);
@@ -848,6 +1429,13 @@ library ConfigLib {
       raw[i] = tag[i];
     }
     return vm.toString(raw);
+  }
+
+  /// @dev For callers without the cheatcode handle (plain contracts like ValidateConfig's loader).
+  function addressToString(
+    address value
+  ) internal pure returns (string memory) {
+    return vm.toString(value);
   }
 
   // --------------------------------------------------------------------------
@@ -940,23 +1528,11 @@ library ConfigLib {
     return leftBytes.length < rightBytes.length;
   }
 
-  function _contains(
-    string memory text,
-    string memory needle
-  ) private pure returns (bool) {
-    bytes memory textBytes = bytes(text);
-    bytes memory needleBytes = bytes(needle);
-    if (needleBytes.length == 0 || needleBytes.length > textBytes.length) return needleBytes.length == 0;
-    for (uint256 i = 0; i <= textBytes.length - needleBytes.length; ++i) {
-      bool matched = true;
-      for (uint256 j = 0; j < needleBytes.length; ++j) {
-        if (textBytes[i + j] != needleBytes[j]) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) return true;
-    }
-    return false;
+  /// @dev The text after the last '/' in `path`; all of `path` when it has none.
+  function _fileName(
+    string memory path
+  ) private pure returns (string memory) {
+    string[] memory segments = vm.split(path, "/");
+    return segments[segments.length - 1];
   }
 }

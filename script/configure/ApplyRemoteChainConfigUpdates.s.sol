@@ -11,7 +11,8 @@ import {console2} from "forge-std/console2.sol";
 
 /// @title ApplyRemoteChainConfigUpdates
 /// @notice Per destination: local router + verification fee + gas +
-///         payload size + allowlist toggle on the CommitteeVerifier.
+///         payload size + allowlist flag on the CommitteeVerifier. It refuses to turn the
+///         allowlist on: run ApplyAllowlistUpdates first for that.
 ///         Runs every lane whose SOURCE is the given chain AND whose versionTag matches the
 ///         given one (one verifier per run), batched into ONE call, and skips the
 ///         lanes already matching on-chain — so --rpc-url is required in BOTH output
@@ -80,6 +81,7 @@ contract ApplyRemoteChainConfigUpdates is BaseScript {
       ++matched;
 
       _assertValidConfig(lane);
+      _assertNotEnablingAllowlist(verifier, lane);
 
       // Every field this script writes already matches.
       if (isCurrent(verifier, lane)) {
@@ -113,8 +115,17 @@ contract ApplyRemoteChainConfigUpdates is BaseScript {
   ) external {
     require(versionTag != bytes4(0), "ApplyRemoteChainConfigUpdates: versionTag cannot be zero");
     _initOutput(chainAlias);
+    _run(chainAlias, versionTag, ConfigLib.readDeployment(chainAlias), ConfigLib.readLanes());
+  }
 
-    Types.Deployment memory deployment = ConfigLib.readDeployment(chainAlias);
+  /// @dev run() past output selection, with its config reads as parameters so a test can
+  ///      drive it without the env or `config/`. Every path ends in the one `_flush`.
+  function _run(
+    string memory chainAlias,
+    bytes4 versionTag,
+    Types.Deployment memory deployment,
+    Types.LaneConfig[] memory lanes
+  ) internal {
     address verifier = ConfigLib.verifierByTag(deployment, versionTag);
     _assertReachable(verifier, "verifier");
 
@@ -122,26 +133,27 @@ contract ApplyRemoteChainConfigUpdates is BaseScript {
     console2.log("  target verifier:", verifier);
 
     (BaseVerifier.RemoteChainConfigArgs[] memory args, uint256 matched) =
-      argsFor(ConfigLib.readLanes(), chainAlias, versionTag, verifier);
+      argsFor(lanes, chainAlias, versionTag, verifier);
 
-    require(
-      matched > 0,
-      string.concat(
-        "ApplyRemoteChainConfigUpdates: no lanes with source ",
-        chainAlias,
-        " pinned to versionTag ",
-        ConfigLib.tagToString(versionTag)
-      )
-    );
-    if (args.length == 0) {
+    if (matched == 0) {
+      console2.log(
+        string.concat(
+          "[ApplyRemoteChainConfigUpdates] nothing to do: no lanes with source ",
+          chainAlias,
+          " pinned to versionTag ",
+          ConfigLib.tagToString(versionTag)
+        )
+      );
+    } else if (args.length == 0) {
       console2.log("[ApplyRemoteChainConfigUpdates] nothing to do: every lane is already current:", matched);
-      return;
+    } else {
+      console2.log("[ApplyRemoteChainConfigUpdates] staged lanes:", args.length, "of", matched);
+      _stage(callFor(verifier, args));
     }
-    console2.log("[ApplyRemoteChainConfigUpdates] staged lanes:", args.length, "of", matched);
-    _stage(callFor(verifier, args));
 
     // The tag is part of the batch name: per-tag runs on the same chain must not
-    // overwrite each other's Safe batch.
+    // overwrite each other's Safe batch. Reached with nothing staged too, so a stale
+    // batch from an earlier run is removed.
     _flush(string.concat("apply-remote-chain-config-", chainAlias, "-", ConfigLib.tagToString(versionTag)));
   }
 
@@ -175,5 +187,33 @@ contract ApplyRemoteChainConfigUpdates is BaseScript {
     if (lane.remote.router == address(0)) {
       console2.log("  WARN router == 0: OUTBOUND PAUSED for this destination (emergency lever)");
     }
+  }
+
+  /// @dev Reverts when the lane has allowlistEnabled on and the verifier has it off for the
+  ///      lane's destination. Only ApplyAllowlistUpdates turns the flag on, in the same call
+  ///      that adds the senders.
+  function _assertNotEnablingAllowlist(
+    address verifier,
+    Types.LaneConfig memory lane
+  ) internal view {
+    if (!lane.allowlist.allowlistEnabled) return;
+    (
+      BaseVerifier.RemoteChainConfigArgs memory remote,
+      // the senders are not compared here
+      // forge-lint: disable-next-line(unused-return)
+    ) = CommitteeVerifier(verifier).getRemoteChainConfig(lane.dest.chainSelector);
+    require(
+      remote.allowlistEnabled,
+      string.concat(
+        "ApplyRemoteChainConfigUpdates: lane ",
+        lane.name,
+        " has allowlistEnabled=true, but the verifier has the allowlist off for its destination",
+        " - run make apply-allowlists CHAIN=",
+        lane.source.aliasName,
+        " TAG=",
+        ConfigLib.tagToString(lane.versionTag),
+        " first (and execute it)"
+      )
+    );
   }
 }

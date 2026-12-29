@@ -26,16 +26,18 @@ the target does not broadcast, or broadcasts unconditionally as EOA.
 | `make lint-sh` | shellcheck every wrapper script | n/a | n/a | none |
 | `make lint-typos` | spell-check the whole repo (needs crate-ci/typos: cargo install typos-cli) | n/a | n/a | none |
 | `make sync-selftest` | offline tests for the config-sync write/override semantics | n/a | n/a | none |
+| `make verify-selftest` | offline tests for how verify.sh reads the deployment record | n/a | n/a | none |
+| `make governance-selftest` | offline tests for the exit codes of the drift and parity wrappers | n/a | n/a | none |
 | `make clean` | forge clean | n/a | n/a | none |
 
 ## Chain config
 
 | Target | Purpose | Caller | Mode | Key inputs |
 |---|---|---|---|---|
-| `make discover` | list the CCIP API chain catalog + local config status | n/a | n/a | none |
+| `make discover` | list the CCIP API chain catalog (CCIP_ENV=mainnet\|testnet, default mainnet) + local config status | n/a | n/a | none |
 | `make add-chain` | seed config/chains/<alias>.json from the API; never overwrites | n/a | n/a | CHAIN, SELECTOR |
 | `make sync-check` | config vs the CCIP API, all chains; read-only; exit 0 clean / 1 drift / 2 could not run | n/a | n/a | none |
-| `make sync-chain` | accept upstream CCIP values for ONE chain | n/a | n/a | CHAIN |
+| `make sync-chain` | accept upstream CCIP values for ONE chain; a router or rmn change needs ALLOW_ROUTER_CHANGE=true / ALLOW_RMN_CHANGE=true | n/a | n/a | CHAIN |
 
 ## Deploy
 
@@ -43,21 +45,26 @@ the target does not broadcast, or broadcasts unconditionally as EOA.
 |---|---|---|---|---|
 | `make bootstrap-factory` | CREATE2Factory; must be the deployer's FIRST tx on the chain | deployer | eoa | CHAIN, RPC_URL |
 | `make deploy-resolver` | resolver via CREATE2; must land at the same address on every chain | deployer | eoa | CHAIN, RPC_URL |
+| `make deploy-batch-precondition` | BatchPrecondition via CREATE2; SAFE batches that rewrite a remote chain config need it | deployer | eoa | CHAIN, RPC_URL |
 | `make deploy-verifier` | CommitteeVerifier for TAG; appends to the deployment record | deployer | eoa | CHAIN, TAG, RPC_URL |
-| `make verify` | source-verify recorded contracts; ONLY=factory\|resolver\|verifiers\|verifier:<tag> | deployer | n/a | CHAIN |
+| `make deploy-bps-verifier` | BpsFeeCommitteeVerifier for TAG; same config + record as deploy-verifier | deployer | eoa | CHAIN, TAG, RPC_URL |
+| `make deploy-price-adapter` | price adapter declared for TOKEN in the operator file; appends to the deployment record | deployer | eoa | CHAIN, RPC_URL |
+| `make verify` | source-verify recorded contracts; ONLY=factory\|resolver\|verifiers\|verifier:<tag>\|adapters\|adapter:<token> | deployer | n/a | CHAIN |
 
 ## Configure
 
 | Target | Purpose | Caller | Mode | Key inputs |
 |---|---|---|---|---|
 | `make apply-remote-config` | lane remoteChainConfig on the SOURCE chain's verifier | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
-| `make pause-lane` | stop new sends on a lane (router = 0 on the SOURCE verifier); writes the lane file, commit it | owner | eoa,safe | LANE, RPC_URL, SAFE_ADDRESS (mode=safe only) |
+| `make pause-lane` | stop new sends on a lane (router = 0 on the SOURCE verifier); writes the lane file, commit it; PAUSE_TARGET=declared pauses a mid-rotation verifier with another owner | owner | eoa,safe | LANE, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make apply-allowlists` | lane sender allowlists on the SOURCE chain's verifier | owner-or-allowlistAdmin | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make apply-signature-configs` | committee signer sets on the DEST chain's verifier | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make set-dynamic-config` | verifier { feeAggregator, allowlistAdmin } from operator config | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make set-finality-config` | verifier allowed-finality cap from operator config | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make update-storage-locations` | verifier storageLocations (caller: storageLocationsAdmin) | storageLocationsAdmin | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
-| `make apply-inbound` | resolver inbound map (versionTag -> verifier) for lanes INTO this chain | owner | eoa,safe | CHAIN, RPC_URL, SAFE_ADDRESS (mode=safe only) |
+| `make apply-bps-config` | bps verifier only: its pricedTokens adapters, lane bpsFeeConfig, requireAllTokensPriced; after apply-remote-config | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
+| `make remove-price-adapter` | bps verifier only: unregister TOKEN's adapter; delete TOKEN from the verifier's pricedTokens first | owner | eoa,safe | CHAIN, TAG, RPC_URL, SAFE_ADDRESS (mode=safe only) |
+| `make apply-inbound` | resolver inbound map (versionTag -> verifier) for every verifier declared on this chain | owner | eoa,safe | CHAIN, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make apply-outbound` | resolver outbound map (dest selector -> verifier) for lanes FROM this chain | owner | eoa,safe | CHAIN, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make set-fee-aggregator` | resolver feeAggregator from operator config | owner | eoa,safe | CHAIN, RPC_URL, SAFE_ADDRESS (mode=safe only) |
 | `make apply-factory-allowlist` | factory createAndCall allowlist from operator config; prunes the bootstrap deployer | owner | eoa,safe | CHAIN, RPC_URL, SAFE_ADDRESS (mode=safe only) |
@@ -85,11 +92,11 @@ the target does not broadcast, or broadcasts unconditionally as EOA.
 | Target | Purpose | Caller | Mode | Key inputs |
 |---|---|---|---|---|
 | `make snapshot` | write live roles + verifier settings to out/governance/ (read-only) | any | n/a | CHAIN, RPC_URL |
-| `make drift` | CI-schedulable; exit 0 clean / 1 drift / 2 rpc-unavailable | any | n/a | CHAIN, RPC_URL |
+| `make drift` | CI-schedulable; drift-check.sh exits 0 clean / 1 drift / 2 rpc-unavailable, make exits 2 on any failure | any | n/a | CHAIN, RPC_URL |
 | `make deployments-doc` | regenerate docs/src/deployments.md from config/ | any | n/a | none |
-| `make deployments-check` | CI: fail if the doc is stale, or if the resolver address diverges | any | n/a | none |
+| `make deployments-check` | CI: fail if the doc is stale, the resolver address diverges, or a recorded rmn differs from config | any | n/a | none |
 | `make validate-config` | parse every config/ file + cross-checks (lanes vs chains, operator, catalog); no RPC | any | n/a | none |
 | `make parity-config` | LANE=<name>; config-vs-config only — no RPC | any | n/a | LANE |
-| `make parity` | LANE=<name> SOURCE_RPC=.. DEST_RPC=..; all three legs, worst-of exit | any | n/a | LANE, SOURCE_RPC, DEST_RPC |
+| `make parity` | LANE=<name> SOURCE_RPC=.. DEST_RPC=..; all three legs; lane-parity-check.sh exits 0 clean / 1 mismatch / 2 rpc-unavailable, make exits 2 on any failure | any | n/a | LANE, SOURCE_RPC, DEST_RPC |
 | `make commands-doc` | regenerate docs/src/commands.md from the Makefile | n/a | n/a | none |
 | `make commands-check` | CI: fail if the doc is stale, or a target is missing a help description | n/a | n/a | none |

@@ -8,6 +8,21 @@ import {Types} from "../../src/lib/Types.sol";
 import {CommitteeVerifierSetup} from "./CommitteeVerifierSetup.t.sol";
 import {BaseVerifier} from "@chainlink/contracts-ccip/contracts/ccvs/components/BaseVerifier.sol";
 
+/// @dev Drives run()'s body in SAFE mode with in-memory config: the env and `config/` are
+///      process-global, so going through them would make the test order-sensitive.
+contract ApplyAllowlistUpdatesHarness is ApplyAllowlistUpdates {
+  function runSafe(
+    string calldata outputAlias,
+    string calldata chainAlias,
+    bytes4 versionTag,
+    Types.Deployment memory deployment,
+    Types.LaneConfig[] memory lanes
+  ) external {
+    _initOutput(OutputMode.SAFE, outputAlias, address(0x5AFE));
+    _run(chainAlias, versionTag, deployment, lanes);
+  }
+}
+
 /// @notice Exercises the ApplyAllowlistUpdates builder against the real audited
 ///         CommitteeVerifier (deployed by the fixture; this test is owner + allowlistAdmin).
 contract ApplyAllowlistUpdatesTest is CommitteeVerifierSetup {
@@ -207,7 +222,7 @@ contract ApplyAllowlistUpdatesTest is CommitteeVerifierSetup {
     Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
     lane.allowlist.allowlistEnabled = false;
     lane.allowlist.allowedSenders = _single(SENDER_A);
-    vm.expectRevert("ApplyAllowlistUpdates: allowedSenders requires allowlistEnabled=true");
+    vm.expectRevert("ApplyAllowlistUpdates: lane test-lane: allowedSenders requires allowlistEnabled=true");
     // the expected revert is the assertion; the call returns no value
     // forge-lint: disable-next-line(unused-return)
     script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
@@ -216,7 +231,7 @@ contract ApplyAllowlistUpdatesTest is CommitteeVerifierSetup {
   function test_reverts_whenSenderIsZeroAddress() public {
     Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
     lane.allowlist.allowedSenders = _single(address(0));
-    vm.expectRevert("ApplyAllowlistUpdates: zero-address sender in allowedSenders");
+    vm.expectRevert("ApplyAllowlistUpdates: lane test-lane: zero address in .allowlist.allowedSenders");
     // the expected revert is the assertion; the call returns no value
     // forge-lint: disable-next-line(unused-return)
     script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
@@ -225,7 +240,9 @@ contract ApplyAllowlistUpdatesTest is CommitteeVerifierSetup {
   function test_reverts_whenSendersDuplicated() public {
     Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
     lane.allowlist.allowedSenders = _pair(SENDER_A, SENDER_A);
-    vm.expectRevert("ApplyAllowlistUpdates: duplicate sender in allowedSenders");
+    vm.expectRevert(
+      "ApplyAllowlistUpdates: lane test-lane: duplicate address 0x00000000000000000000000000000000000000A1 in .allowlist.allowedSenders"
+    );
     // the expected revert is the assertion; the call returns no value
     // forge-lint: disable-next-line(unused-return)
     script.argsFor(_oneLane(lane), SRC_ALIAS, VERSION_TAG, address(verifier));
@@ -331,5 +348,34 @@ contract ApplyAllowlistUpdatesTest is CommitteeVerifierSetup {
 
     assertTrue(script.isCurrent(address(verifier), lanes[0]), "dest 111 configured");
     assertTrue(script.isCurrent(address(verifier), lanes[1]), "dest 222 configured");
+  }
+
+  // ---------------------------------------------------------------------------
+  //  run: a run that stages nothing still clears the previous run's batch
+  // ---------------------------------------------------------------------------
+
+  function test_run_nothingToDo_removesStaleBatch() public {
+    string memory outputAlias = "test/allowlist-nothing-to-do";
+    string memory path =
+      _plantStaleBatch(outputAlias, string.concat("apply-allowlist-updates-", SRC_ALIAS, "-0x00010001"));
+    // allowlistEnabled=false with no senders is the verifier's untouched state.
+    Types.LaneConfig memory lane = _selectableLane(SRC_ALIAS, DEST, VERSION_TAG);
+    lane.allowlist.allowlistEnabled = false;
+
+    new ApplyAllowlistUpdatesHarness()
+      .runSafe(outputAlias, SRC_ALIAS, VERSION_TAG, _fixtureDeployment(SRC_ALIAS), _oneLane(lane));
+
+    assertFalse(vm.exists(path), "stale batch removed rather than left importable");
+  }
+
+  function test_run_noMatchingLanes_removesStaleBatch() public {
+    string memory outputAlias = "test/allowlist-no-matching-lanes";
+    string memory path =
+      _plantStaleBatch(outputAlias, string.concat("apply-allowlist-updates-", SRC_ALIAS, "-0x00010001"));
+
+    new ApplyAllowlistUpdatesHarness()
+      .runSafe(outputAlias, SRC_ALIAS, VERSION_TAG, _fixtureDeployment(SRC_ALIAS), new Types.LaneConfig[](0));
+
+    assertFalse(vm.exists(path), "stale batch removed rather than left importable");
   }
 }

@@ -22,6 +22,27 @@ contract ChainAssertHarness {
   }
 }
 
+/// @dev External seam for the lane readers, so their reverts land one call deeper than the test.
+contract LaneReadHarness {
+  function readLane(
+    string calldata laneName
+  ) external view returns (Types.LaneConfig memory) {
+    return ConfigLib.readLane(laneName);
+  }
+
+  function readLaneUnchecked(
+    string calldata laneName
+  ) external view returns (Types.LaneConfig memory) {
+    return ConfigLib.readLaneUnchecked(laneName);
+  }
+
+  function readLanesByPaths(
+    string[] calldata paths
+  ) external view returns (Types.LaneConfig[] memory) {
+    return ConfigLib.readLanesByPaths(paths);
+  }
+}
+
 /// @notice Unit tests for the config-as-data loader. Uses the shipped example files
 ///         directly (path-based) so it does not depend on operator-specific configs.
 contract ConfigLibTest is Test {
@@ -132,6 +153,89 @@ contract ConfigLibTest is Test {
     ConfigLib.requireKnownTag(tag, "test");
   }
 
+  function test_readLaneByPath_revertsOnDuplicateAllowedSender() public {
+    _expectLaneRevert(
+      "dup-sender",
+      _laneJsonWithAllowlist(
+        '"allowedSenders":["0x3000000000000000000000000000000000000001","0x3000000000000000000000000000000000000001"]'
+      ),
+      "duplicate address 0x3000000000000000000000000000000000000001 in .allowlist.allowedSenders"
+    );
+  }
+
+  function test_readLaneByPath_revertsOnSendersWithAllowlistDisabled() public {
+    _expectLaneRevert(
+      "senders-disabled",
+      _laneJsonWithAllowlist(false, '"allowedSenders":["0x3000000000000000000000000000000000000001"]'),
+      "ConfigLib: allowedSenders requires allowlistEnabled=true in out/governance/lane-senders-disabled.local.json"
+    );
+  }
+
+  function test_readLaneByPath_revertsOnZeroAllowedSender() public {
+    _expectLaneRevert(
+      "zero-sender",
+      _laneJsonWithAllowlist('"allowedSenders":["0x0000000000000000000000000000000000000000"]'),
+      "zero address in .allowlist.allowedSenders"
+    );
+  }
+
+  function test_readLaneByPath_acceptsAllowlistDisabledWithNoSenders() public {
+    string memory path = "out/governance/lane-disabled-empty.local.json";
+    vm.createDir("out/governance", true);
+    vm.writeFile(path, _laneJsonWithAllowlist(false, '"allowedSenders":[]'));
+    Types.LaneConfig memory lane = this.callReadLane(path);
+    vm.removeFile(path);
+    assertFalse(lane.allowlist.allowlistEnabled);
+    assertEq(lane.allowlist.allowedSenders.length, 0);
+  }
+
+  function test_allowlistError_listsEveryBrokenRule() public pure {
+    Types.AllowlistConfig memory allowlist;
+    allowlist.allowedSenders = new address[](3);
+    allowlist.allowedSenders[0] = address(0xA1);
+    allowlist.allowedSenders[2] = address(0xA1);
+    assertEq(
+      ConfigLib.allowlistError(allowlist),
+      string.concat(
+        "allowedSenders requires allowlistEnabled=true; ",
+        "duplicate address 0x00000000000000000000000000000000000000A1 in .allowlist.allowedSenders; ",
+        "zero address in .allowlist.allowedSenders"
+      )
+    );
+  }
+
+  function test_allowlistError_emptyForAValidAllowlist() public pure {
+    Types.AllowlistConfig memory allowlist;
+    allowlist.allowlistEnabled = true;
+    allowlist.allowedSenders = new address[](1);
+    allowlist.allowedSenders[0] = address(0xA1);
+    assertEq(ConfigLib.allowlistError(allowlist), "");
+  }
+
+  function _laneJsonWithAllowlist(
+    string memory allowedSendersLine
+  ) private pure returns (string memory) {
+    return _laneJsonWithAllowlist(true, allowedSendersLine);
+  }
+
+  function _laneJsonWithAllowlist(
+    bool allowlistEnabled,
+    string memory allowedSendersLine
+  ) private pure returns (string memory) {
+    return string.concat(
+      '{"name":"tmp-lane",',
+      '"source":{"alias":"a","chainSelector":"1"},',
+      '"dest":{"alias":"b","chainSelector":"2"},',
+      '"versionTag":"0x00010001",',
+      '"remoteChainConfig":{"router":"0x0000000000000000000000000000000000000000",',
+      '"feeUSDCents":0,"gasForVerification":200000,"payloadSizeBytes":0},',
+      '"allowlist":{"allowlistEnabled":',
+      allowlistEnabled ? "true," : "false,",
+      allowedSendersLine,
+      "}}"
+    );
+  }
+
   function _laneJsonWithVersionTagLine(
     string memory versionTagLine
   ) private pure returns (string memory) {
@@ -169,15 +273,194 @@ contract ConfigLibTest is Test {
     return ConfigLib.readLaneByPath(path);
   }
 
+  function test_lanesForChain_keepsTheLanesNamingTheAliasAtEitherEnd() public {
+    string[] memory paths = new string[](3);
+    paths[0] = _writeLaneFixture("for-chain-a-b", _laneEndpointsJson("a", "b"));
+    paths[1] = _writeLaneFixture("for-chain-c-d", _laneEndpointsJson("c", "d"));
+    paths[2] = _writeLaneFixture("for-chain-d-a", _laneEndpointsJson("d", "a"));
+
+    string[] memory forChain = ConfigLib.lanesForChain(paths, "a", 1);
+    assertEq(forChain.length, 2, "a is the source of one lane and the dest of another");
+    assertEq(forChain[0], paths[0], "source end, input order kept");
+    assertEq(forChain[1], paths[2], "dest end");
+    assertEq(ConfigLib.lanesForChain(paths, "e", 5).length, 0, "no lane names e");
+
+    _removeLaneFixtures(paths);
+  }
+
+  function test_lanesForChain_skipsAnotherChainsLaneThatDoesNotLoad() public {
+    string[] memory paths = new string[](1);
+    paths[0] = _writeLaneFixture(
+      "for-chain-unloadable",
+      '{"source":{"alias":"c","chainSelector":"not a number"},"dest":{"alias":"d","chainSelector":{"x":1}}}'
+    );
+
+    try this.callReadLane(paths[0]) {
+      fail();
+    } catch {}
+    assertEq(ConfigLib.lanesForChain(paths, "a", 1).length, 0, "not read past its aliases and chain selectors");
+
+    _removeLaneFixtures(paths);
+  }
+
+  function test_lanesForChain_keepsALaneNamingTheChainBySelectorOnly() public {
+    string[] memory paths = new string[](3);
+    paths[0] = _writeLaneFixture(
+      "for-chain-selector-source",
+      '{"source":{"alias":"c","chainSelector":"16015286601757825753"},"dest":{"alias":"d","chainSelector":"2"}}'
+    );
+    paths[1] = _writeLaneFixture(
+      "for-chain-selector-dest",
+      '{"source":{"alias":"d","chainSelector":"2"},"dest":{"alias":"c","chainSelector":16015286601757825753}}'
+    );
+    paths[2] = _writeLaneFixture(
+      "for-chain-selector-other",
+      '{"source":{"alias":"c","chainSelector":"3"},"dest":{"alias":"d","chainSelector":"2"}}'
+    );
+
+    string[] memory forChain = ConfigLib.lanesForChain(paths, "a", 16_015_286_601_757_825_753);
+    assertEq(forChain.length, 2, "a's selector at the source of one lane and the dest of another");
+    assertEq(forChain[0], paths[0], "source selector, as a string");
+    assertEq(forChain[1], paths[1], "dest selector, as a number");
+
+    _removeLaneFixtures(paths);
+  }
+
+  /// @dev The pair `checkLaneDirections` reports: a file that names two other aliases but this
+  ///      chain's selectors declares the same direction as this chain's own lane.
+  function test_lanesForChain_keepsBothFilesOfADuplicateDirection() public {
+    string[] memory paths = new string[](2);
+    paths[0] = _writeLaneFixture(
+      "for-chain-dup-own", '{"source":{"alias":"a","chainSelector":"1"},"dest":{"alias":"b","chainSelector":"2"}}'
+    );
+    paths[1] = _writeLaneFixture(
+      "for-chain-dup-copy", '{"source":{"alias":"x","chainSelector":"1"},"dest":{"alias":"y","chainSelector":"2"}}'
+    );
+
+    assertEq(ConfigLib.lanesForChain(paths, "a", 1).length, 2, "source chain sees both files");
+    assertEq(ConfigLib.lanesForChain(paths, "b", 2).length, 2, "dest chain sees both files");
+
+    _removeLaneFixtures(paths);
+  }
+
+  function test_lanesForChain_revertsOnALaneWithoutAnAlias() public {
+    string[] memory paths = new string[](1);
+    paths[0] = _writeLaneFixture("for-chain-no-alias", '{"source":{},"dest":{"alias":"d"}}');
+
+    try this.callLanesForChain(paths, "a", 1) {
+      fail();
+    } catch Error(string memory reason) {
+      assertEq(reason, string.concat("ConfigLib: ", paths[0], " has no source.alias or no dest.alias"));
+    }
+
+    _removeLaneFixtures(paths);
+  }
+
+  /// @dev External wrapper: library internals inline, and the revert must happen in a CALL.
+  function callLanesForChain(
+    string[] calldata paths,
+    string calldata aliasName,
+    uint64 chainSelector
+  ) external view returns (string[] memory) {
+    return ConfigLib.lanesForChain(paths, aliasName, chainSelector);
+  }
+
+  function _laneEndpointsJson(
+    string memory sourceAlias,
+    string memory destAlias
+  ) private pure returns (string memory) {
+    return string.concat('{"source":{"alias":"', sourceAlias, '"},"dest":{"alias":"', destAlias, '"}}');
+  }
+
+  /// @dev Own fixture path per case: forge runs tests concurrently on a shared filesystem.
+  function _writeLaneFixture(
+    string memory caseName,
+    string memory json
+  ) private returns (string memory path) {
+    path = string.concat("out/governance/lane-", caseName, ".local.json");
+    vm.createDir("out/governance", true);
+    vm.writeFile(path, json);
+  }
+
+  function _removeLaneFixtures(
+    string[] memory paths
+  ) private {
+    for (uint256 i = 0; i < paths.length; ++i) {
+      vm.removeFile(paths[i]);
+    }
+  }
+
   function test_listLanes_skipsTemplatesAndExamples() public view {
     // Every listed path must be a .json and must NOT be a template or example,
     // regardless of how many real lane files exist locally.
     string[] memory lanes = ConfigLib.listLanes();
     for (uint256 i = 0; i < lanes.length; ++i) {
-      assertTrue(_endsWithJson(lanes[i]), "listed path must end in .json");
-      assertFalse(_contains(lanes[i], "_template"), "must skip _template files");
-      assertFalse(_contains(lanes[i], ".example."), "must skip .example files");
+      string memory name = _fileName(lanes[i]);
+      assertTrue(_endsWith(name, ".json"), "listed file must end in .json");
+      assertFalse(_startsWith(name, "_template"), "must skip _template files");
+      assertFalse(_endsWith(name, ".example.json"), "must skip .example.json files");
+      assertFalse(_startsWith(name, "zz-scratch-"), "must skip zz-scratch fixtures");
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  //  real config files: decided by the file name, not the folders above it
+  // ---------------------------------------------------------------------------
+
+  /// @dev A folder whose name holds `zz-scratch-`, `_template` and `.example.`.
+  string internal constant MARKER_FOLDER = "zz-scratch-l27_template.example.dir";
+  string internal constant MARKER_DIR = "out/governance/zz-scratch-l27_template.example.dir/";
+
+  function test_isRealConfigFile_ignoresFolderNames() public pure {
+    assertTrue(ConfigLib.isRealConfigFile("/work/kit_template/config/operator/lanes/sepolia-to-base_sepolia.json"));
+    assertTrue(ConfigLib.isRealConfigFile("/work/kit.example.v2/config/operator/lanes/sepolia-to-base_sepolia.json"));
+    assertTrue(ConfigLib.isRealConfigFile("/work/zz-scratch-kit/config/operator/lanes/sepolia-to-base_sepolia.json"));
+    assertTrue(ConfigLib.isRealConfigFile("/_template/zz-scratch-kit/sepolia.example.json/sepolia.json"));
+  }
+
+  function test_isRealConfigFile_skipsTemplateExampleAndFixture() public pure {
+    assertFalse(ConfigLib.isRealConfigFile("/work/kit/config/operator/lanes/_template.json"));
+    assertFalse(ConfigLib.isRealConfigFile("/work/kit/config/operator/lanes/sepolia-to-base_sepolia.example.json"));
+    assertFalse(ConfigLib.isRealConfigFile("/work/kit/config/chains/zz-scratch-ownership-factory.json"));
+  }
+
+  /// @dev `_template` and `zz-scratch-` match at the start of the name, `.example.json` at its end.
+  function test_isRealConfigFile_keepsAMarkerElsewhereInTheName() public pure {
+    assertTrue(ConfigLib.isRealConfigFile("config/operator/lanes/sepolia-to-my_template_net.json"));
+    assertTrue(ConfigLib.isRealConfigFile("config/chains/my-zz-scratch-net.json"));
+    assertTrue(ConfigLib.isRealConfigFile("config/chains/my.example.net.json"));
+  }
+
+  function test_isRealConfigFile_skipsNonJson() public pure {
+    assertFalse(ConfigLib.isRealConfigFile("config/operator/lanes/README.md"));
+    assertFalse(ConfigLib.isRealConfigFile("config/operator/lanes/sepolia.json.bak"));
+    assertFalse(ConfigLib.isRealConfigFile("config/operator/lanes/"));
+    assertFalse(ConfigLib.isRealConfigFile(""));
+  }
+
+  function test_isRealConfigFile_pathWithoutFolderIsJudgedAsTheName() public pure {
+    assertTrue(ConfigLib.isRealConfigFile("sepolia.json"));
+    assertFalse(ConfigLib.isRealConfigFile("_template.json"));
+    assertFalse(ConfigLib.isRealConfigFile("sepolia.example.json"));
+    assertFalse(ConfigLib.isRealConfigFile("zz-scratch-sepolia.json"));
+  }
+
+  /// @dev Lists a real directory, so the paths are the ones `vm.readDir` returns.
+  function test_listRealJsonFiles_inMarkerNamedFolder_returnsTheRealFile() public {
+    vm.createDir(MARKER_DIR, true);
+    vm.writeFile(string.concat(MARKER_DIR, "_template.json"), "{}");
+    vm.writeFile(string.concat(MARKER_DIR, "a-to-b.example.json"), "{}");
+    vm.writeFile(string.concat(MARKER_DIR, "zz-scratch-x.json"), "{}");
+    vm.writeFile(string.concat(MARKER_DIR, "notes.txt"), "");
+    vm.writeFile(string.concat(MARKER_DIR, "a-to-b.json"), "{}");
+
+    string[] memory paths = ConfigLib.listRealJsonFiles(MARKER_DIR);
+
+    assertEq(paths.length, 1, "exactly the one real file");
+    assertTrue(vm.contains(paths[0], MARKER_FOLDER), "the listed path holds the folder name");
+    assertEq(_fileName(paths[0]), "a-to-b.json");
+
+    vm.removeDir(MARKER_DIR, true);
   }
 
   // ---------------------------------------------------------------------------
@@ -208,6 +491,17 @@ contract ConfigLibTest is Test {
         '"allowlist":["0x0000000000000000000000000000000000000000"]}}'
       ),
       "zero address in factory.allowlist"
+    );
+  }
+
+  function test_readOperatorByPath_revertsOnDuplicateInFactoryAllowlist() public {
+    _expectRolesRevert(
+      "dup-in-allowlist",
+      _rolesJson(
+        '"factory":{"roles":{"owner":"0x2000000000000000000000000000000000000001",'
+        '"allowlist":["0x2000000000000000000000000000000000000001","0x2000000000000000000000000000000000000001"]}}'
+      ),
+      "duplicate address 0x2000000000000000000000000000000000000001 in .factory.roles.allowlist"
     );
   }
 
@@ -273,6 +567,77 @@ contract ConfigLibTest is Test {
   }
 
   // ---------------------------------------------------------------------------
+  //  operator file read by alias: the alias it declares must equal the filename
+  // ---------------------------------------------------------------------------
+
+  string internal constant OPERATOR_ALIAS_MISMATCH =
+    "ConfigLib: config/operator/chains/zz-scratch-alias-mismatch.json declares alias 'zz-scratch-alias-other' (must equal the filename)";
+
+  function test_readOperator_readsWhenAliasEqualsFilename() public view {
+    assertEq(ConfigLib.readOperator("zz-scratch-alias-match").aliasName, "zz-scratch-alias-match");
+    assertEq(
+      ConfigLib.readOperatorOrEmpty("zz-scratch-alias-match").resolver.roles.owner,
+      address(0x2000000000000000000000000000000000000001),
+      "the file is read, not the empty default"
+    );
+  }
+
+  function test_readOperator_revertsWhenFileDeclaresAnotherAlias() public {
+    try this.callReadOperator("zz-scratch-alias-mismatch") {
+      fail();
+    } catch Error(string memory reason) {
+      assertEq(reason, OPERATOR_ALIAS_MISMATCH);
+    }
+  }
+
+  function test_readOperatorOrEmpty_revertsWhenFileDeclaresAnotherAlias() public {
+    try this.callReadOperatorOrEmpty("zz-scratch-alias-mismatch") {
+      fail();
+    } catch Error(string memory reason) {
+      assertEq(reason, OPERATOR_ALIAS_MISMATCH);
+    }
+  }
+
+  function test_readOperatorOrEmpty_missingReturnsAliasOnly() public view {
+    Types.OperatorConfig memory operator = ConfigLib.readOperatorOrEmpty("does-not-exist-xyz");
+    assertEq(operator.aliasName, "does-not-exist-xyz", "alias set");
+    assertEq(operator.verifiers.length, 0, "no verifiers");
+  }
+
+  function test_committeeFor_revertsWhenTheSourceFileDeclaresAnotherAlias() public {
+    Types.LaneConfig memory lane;
+    lane.source.aliasName = "zz-scratch-alias-mismatch";
+    lane.versionTag = bytes4(0x00010001);
+
+    try this.callCommitteeFor(lane) {
+      fail();
+    } catch Error(string memory reason) {
+      assertEq(reason, OPERATOR_ALIAS_MISMATCH);
+    }
+  }
+
+  /// @dev External wrapper: library internals inline, and the revert must happen in a CALL.
+  function callReadOperator(
+    string calldata aliasName
+  ) external view returns (Types.OperatorConfig memory) {
+    return ConfigLib.readOperator(aliasName);
+  }
+
+  /// @dev External wrapper: library internals inline, and the revert must happen in a CALL.
+  function callReadOperatorOrEmpty(
+    string calldata aliasName
+  ) external view returns (Types.OperatorConfig memory) {
+    return ConfigLib.readOperatorOrEmpty(aliasName);
+  }
+
+  /// @dev External wrapper: library internals inline, and the revert must happen in a CALL.
+  function callCommitteeFor(
+    Types.LaneConfig calldata lane
+  ) external view returns (Types.SignatureConfig memory) {
+    return ConfigLib.committeeFor(lane);
+  }
+
+  // ---------------------------------------------------------------------------
   //  allowedFinality: the typed block (config/operator/chains)
   // ---------------------------------------------------------------------------
   function test_readOperatorByPath_parsesAllowedFinalityBlock() public {
@@ -306,14 +671,52 @@ contract ConfigLibTest is Test {
     _expectOperatorRevert("finality-over", '"allowedFinality":{"minBlockDepth":65536},', "must be 1..65535");
   }
 
+  /// @dev Declared [A, A, B, C] with threshold 3 is rejected at load.
+  function test_readOperatorByPath_revertsOnDuplicateSigner() public {
+    _expectRolesRevert(
+      "dup-signer",
+      _operatorJson(
+        '"allowedFinality":{},',
+        '"signatureConfig":{"threshold":3,"signers":["0x1000000000000000000000000000000000000001",'
+        '"0x1000000000000000000000000000000000000001","0x1000000000000000000000000000000000000002",'
+        '"0x1000000000000000000000000000000000000003"]},'
+      ),
+      "duplicate address 0x1000000000000000000000000000000000000001 in .verifiers[0].signatureConfig.signers"
+    );
+  }
+
+  function test_readOperatorByPath_parsesDistinctSigners() public {
+    string memory path = "out/governance/operator-distinct-signers.local.json";
+    vm.createDir("out/governance", true);
+    vm.writeFile(
+      path,
+      _operatorJson(
+        '"allowedFinality":{},',
+        '"signatureConfig":{"threshold":2,"signers":["0x1000000000000000000000000000000000000001",'
+        '"0x1000000000000000000000000000000000000002","0x1000000000000000000000000000000000000003"]},'
+      )
+    );
+    Types.OperatorConfig memory operator = ConfigLib.readOperatorByPath(path);
+    vm.removeFile(path);
+    assertEq(operator.verifiers[0].signatureConfig.signers.length, 3, "three signers");
+    assertEq(operator.verifiers[0].signatureConfig.threshold, 2, "threshold");
+  }
+
   function _operatorJson(
     string memory allowedFinalityLine
+  ) private pure returns (string memory) {
+    return _operatorJson(allowedFinalityLine, '"signatureConfig":{"threshold":0,"signers":[]},');
+  }
+
+  function _operatorJson(
+    string memory allowedFinalityLine,
+    string memory signatureConfigLine
   ) private pure returns (string memory) {
     return string.concat(
       '{"alias":"tmp-operator","verifiers":[{"versionTag":"0x00010001",',
       allowedFinalityLine,
       '"storageLocations":["https://aggregator.example/ccv"],',
-      '"signatureConfig":{"threshold":0,"signers":[]},',
+      signatureConfigLine,
       '"roles":{"owner":"0x2000000000000000000000000000000000000001",',
       '"storageLocationsAdmin":"0x2000000000000000000000000000000000000002",',
       '"allowlistAdmin":"0x2000000000000000000000000000000000000003",',
@@ -520,32 +923,143 @@ contract ConfigLibTest is Test {
     chainConfig.chainId = chainId;
   }
 
-  function _endsWithJson(
-    string memory s
-  ) private pure returns (bool) {
-    bytes memory b = bytes(s);
-    if (b.length < 5) return false;
-    return b[b.length - 5] == "." && b[b.length - 4] == "j" && b[b.length - 3] == "s" && b[b.length - 2] == "o"
-      && b[b.length - 1] == "n";
+  /// @dev The text after the last '/' in `path`.
+  function _fileName(
+    string memory path
+  ) private pure returns (string memory) {
+    string[] memory segments = vm.split(path, "/");
+    return segments[segments.length - 1];
   }
 
-  function _contains(
+  function _startsWith(
     string memory s,
-    string memory needle
+    string memory prefix
+  ) private pure returns (bool) {
+    return vm.indexOf(s, prefix) == 0;
+  }
+
+  function _endsWith(
+    string memory s,
+    string memory suffix
   ) private pure returns (bool) {
     bytes memory b = bytes(s);
-    bytes memory n = bytes(needle);
-    if (n.length == 0 || n.length > b.length) return false;
-    for (uint256 i = 0; i <= b.length - n.length; ++i) {
-      bool ok = true;
-      for (uint256 j = 0; j < n.length; ++j) {
-        if (b[i + j] != n[j]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) return true;
+    bytes memory suf = bytes(suffix);
+    if (suf.length > b.length) return false;
+    for (uint256 i = 0; i < suf.length; ++i) {
+      if (b[b.length - suf.length + i] != suf[i]) return false;
     }
-    return false;
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  //  lane selectors vs chain files: both ends, on every script-facing read
+  // ---------------------------------------------------------------------------
+
+  // Committed chain fixtures: config/chains/zz-scratch-lane-src.json (1001) and
+  // config/chains/zz-scratch-lane-dest.json (1002).
+  string internal constant LANE_SRC = "zz-scratch-lane-src";
+  string internal constant LANE_DEST = "zz-scratch-lane-dest";
+
+  function _selectorLaneJson(
+    string memory name,
+    string memory sourceAlias,
+    string memory sourceSelector,
+    string memory destAlias,
+    string memory destSelector
+  ) private pure returns (string memory) {
+    return string.concat(
+      '{"name":"',
+      name,
+      '","source":{"alias":"',
+      sourceAlias,
+      '","chainSelector":"',
+      sourceSelector,
+      '"},"dest":{"alias":"',
+      destAlias,
+      '","chainSelector":"',
+      destSelector,
+      '"},"versionTag":"0x00010001",',
+      '"remoteChainConfig":{"router":"0x0000000000000000000000000000000000000000",',
+      '"feeUSDCents":0,"gasForVerification":200000,"payloadSizeBytes":0},',
+      '"allowlist":{"allowlistEnabled":false,"allowedSenders":[]}}'
+    );
+  }
+
+  /// @dev Own fixture path per case: forge runs tests concurrently on a shared filesystem.
+  function _writeSelectorLane(
+    string memory caseName,
+    string memory json
+  ) private returns (string[] memory paths) {
+    paths = new string[](1);
+    paths[0] = string.concat("out/governance/lane-selectors-", caseName, ".local.json");
+    vm.createDir("out/governance", true);
+    vm.writeFile(paths[0], json);
+  }
+
+  function _expectLanesRevert(
+    string memory caseName,
+    string memory json,
+    string memory expectedReason
+  ) private {
+    string[] memory paths = _writeSelectorLane(caseName, json);
+    LaneReadHarness h = new LaneReadHarness();
+    try h.readLanesByPaths(paths) {
+      fail();
+    } catch Error(string memory reason) {
+      assertEq(reason, expectedReason, "reason");
+    }
+    vm.removeFile(paths[0]);
+  }
+
+  function test_readLanesByPaths_acceptsSelectorsMatchingChainFiles() public {
+    string[] memory paths = _writeSelectorLane("match", _selectorLaneJson("match", LANE_SRC, "1001", LANE_DEST, "1002"));
+    Types.LaneConfig[] memory lanes = new LaneReadHarness().readLanesByPaths(paths);
+    assertEq(lanes.length, 1, "the lane loaded");
+    assertEq(lanes[0].source.chainSelector, 1001, "source selector");
+    assertEq(lanes[0].dest.chainSelector, 1002, "dest selector");
+    vm.removeFile(paths[0]);
+  }
+
+  function test_readLanesByPaths_revertsOnSourceSelectorMismatch() public {
+    _expectLanesRevert(
+      "source-mismatch",
+      _selectorLaneJson("source-mismatch", LANE_SRC, "1003", LANE_DEST, "1002"),
+      "ConfigLib: lane source-mismatch source chainSelector does not match config/chains/zz-scratch-lane-src.json - the chain file is API-synced; fix the lane"
+    );
+  }
+
+  function test_readLanesByPaths_revertsOnDestSelectorMismatch() public {
+    _expectLanesRevert(
+      "dest-mismatch",
+      _selectorLaneJson("dest-mismatch", LANE_SRC, "1001", LANE_DEST, "1003"),
+      "ConfigLib: lane dest-mismatch dest chainSelector does not match config/chains/zz-scratch-lane-dest.json - the chain file is API-synced; fix the lane"
+    );
+  }
+
+  function test_readLanesByPaths_revertsWhenAChainFileIsMissing() public {
+    _expectLanesRevert(
+      "dest-missing",
+      _selectorLaneJson("dest-missing", LANE_SRC, "1001", "zz-scratch-lane-nowhere", "1002"),
+      "ConfigLib: lane dest-missing dest has no chain config at config/chains/zz-scratch-lane-nowhere.json"
+    );
+  }
+
+  /// @dev Committed fixture config/operator/lanes/zz-scratch-lane-selector-mismatch.json:
+  ///      its dest selector is not the one in its dest alias's chain file.
+  function test_readLane_revertsOnSelectorMismatch() public {
+    LaneReadHarness h = new LaneReadHarness();
+    vm.expectRevert(
+      bytes(
+        "ConfigLib: lane zz-scratch-lane-selector-mismatch dest chainSelector does not match config/chains/zz-scratch-lane-dest.json - the chain file is API-synced; fix the lane"
+      )
+    );
+    // the expected revert is the assertion; the call returns no value
+    // forge-lint: disable-next-line(unused-return)
+    h.readLane("zz-scratch-lane-selector-mismatch");
+  }
+
+  function test_readLaneUnchecked_loadsSelectorMismatch() public {
+    Types.LaneConfig memory lane = new LaneReadHarness().readLaneUnchecked("zz-scratch-lane-selector-mismatch");
+    assertEq(lane.dest.chainSelector, 9999, "the lane's own selector, not the chain file's");
   }
 }
